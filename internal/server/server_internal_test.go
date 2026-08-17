@@ -3,57 +3,61 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/coder/websocket"
 
-	"github.com/aaronmyatt/tarp/internal/control"
+	"github.com/aaronmyatt/tarp/internal/mirror"
 )
 
-// fakeClient is a scripted TmuxClient: canned replies, captured keystrokes,
-// and a hand-fed event stream — the seam that keeps these tests tmux-free.
-type fakeClient struct {
-	events chan control.Event
-	done   chan struct{}
-	sent   chan []byte
-	panes  []string
-	seed   []string
+// fakeSource fakes the mirror: fixed pane list, hand-fed subscription
+// bytes, captured keystrokes — the seam that keeps these tests tmux-free.
+type fakeSource struct {
+	panes []mirror.PaneMeta
+	feed  chan []byte // becomes the subscription channel
+	sent  chan []byte
+	seed  []byte
+	mu    sync.Mutex
 }
 
-func newFakeClient() *fakeClient {
-	return &fakeClient{
-		events: make(chan control.Event, 64),
-		done:   make(chan struct{}),
-		sent:   make(chan []byte, 64),
-		panes:  []string{"%0 80 24 zsh"},
-		seed:   []string{"seeded line"},
+func newFakeSource() *fakeSource {
+	return &fakeSource{
+		panes: []mirror.PaneMeta{{UUID: "u-0", TmuxID: "%0", Session: "t", Command: "zsh", Width: 80, Height: 24}},
+		feed:  make(chan []byte, 64),
+		sent:  make(chan []byte, 64),
+		seed:  []byte("seeded screen\r\n"),
 	}
 }
 
-func (f *fakeClient) Command(_ context.Context, command string) ([]string, error) {
-	switch {
-	case strings.HasPrefix(command, "list-panes"):
-		return f.panes, nil
-	case strings.HasPrefix(command, "capture-pane"):
-		return f.seed, nil
-	default:
-		return nil, fmt.Errorf("fake: unscripted command %q", command)
-	}
+func (f *fakeSource) Panes(_ context.Context) ([]mirror.PaneMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]mirror.PaneMeta(nil), f.panes...), nil
 }
 
-func (f *fakeClient) SendKeys(_ context.Context, _ string, data []byte) error {
+func (f *fakeSource) Subscribe(paneID string) (*mirror.Subscription, bool) {
+	if paneID != "%0" {
+		return nil, false
+	}
+	return mirror.NewTestSubscription(paneID, f.feed), true
+}
+
+func (f *fakeSource) Unsubscribe(_ *mirror.Subscription) {}
+
+func (f *fakeSource) SendKeys(_ context.Context, _ string, data []byte) error {
 	f.sent <- data
 	return nil
 }
 
-func (f *fakeClient) Events() <-chan control.Event { return f.events }
-func (f *fakeClient) Done() <-chan struct{}        { return f.done }
+func (f *fakeSource) Capture(_ context.Context, _ string) ([]byte, error) {
+	return f.seed, nil
+}
 
 func testUIFS() fstest.MapFS {
 	return fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<div id=\"root\"></div>")}}
@@ -87,23 +91,6 @@ func TestValidateLoopback(t *testing.T) {
 	}
 }
 
-func TestParsePaneLine(t *testing.T) {
-	t.Parallel()
-	pane, ok := parsePaneLine("%3 80 24 vim")
-	if !ok || pane.ID != "%3" || pane.Width != 80 || pane.Height != 24 || pane.Command != "vim" {
-		t.Errorf("parsePaneLine full = (%+v, %v)", pane, ok)
-	}
-	if _, ok := parsePaneLine("%3 80"); ok {
-		t.Error("parsePaneLine accepted a truncated line")
-	}
-	if _, ok := parsePaneLine("@1 80 24 zsh"); ok {
-		t.Error("parsePaneLine accepted a window id")
-	}
-	if _, ok := parsePaneLine("%3 eighty 24 zsh"); ok {
-		t.Error("parsePaneLine accepted a non-numeric width")
-	}
-}
-
 func TestValidPanePathID(t *testing.T) {
 	t.Parallel()
 	for _, good := range []string{"0", "42"} {
@@ -118,49 +105,9 @@ func TestValidPanePathID(t *testing.T) {
 	}
 }
 
-func TestHubDropOldestNeverBlocks(t *testing.T) {
-	t.Parallel()
-	events := make(chan control.Event)
-	h := newHub(events)
-	go h.run()
-	sub, live := h.subscribe("%0")
-	if !live {
-		t.Fatal("subscribe reported dead hub")
-	}
-	// Overfill an undrained subscriber; the hub must survive and keep the
-	// NEWEST chunks (oldest sacrificed).
-	overflow := subscriberBufferChunks + 10
-	for i := range overflow {
-		events <- control.Event{Kind: control.EventOutput, PaneID: "%0", Data: []byte{byte(i & 0xff)}}
-	}
-	close(events) // hub shutdown closes sub.ch, ending the drain below
-	last := byte(0)
-	for chunk := range sub.ch {
-		last = chunk[0]
-	}
-	want := byte((overflow - 1) & 0xff)
-	if last != want {
-		t.Errorf("newest surviving chunk = %d, want %d", last, want)
-	}
-}
-
-func TestHubSubscribeAfterShutdown(t *testing.T) {
-	t.Parallel()
-	events := make(chan control.Event)
-	h := newHub(events)
-	go h.run()
-	close(events)
-	<-h.done
-	if _, live := h.subscribe("%0"); live {
-		t.Error("subscribe succeeded on a dead hub")
-	}
-	h.unsubscribe(&subscriber{ch: make(chan []byte), paneID: "%0"}) // must not hang
-}
-
 func TestPanesEndpoint(t *testing.T) {
 	t.Parallel()
-	fake := newFakeClient()
-	ts := httptest.NewServer(New(fake, "testsess", testUIFS()).Handler())
+	ts := httptest.NewServer(New(newFakeSource(), testUIFS()).Handler())
 	defer ts.Close()
 
 	resp := testGet(t, ts.URL+"/api/panes")
@@ -172,14 +119,14 @@ func TestPanesEndpoint(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&panes); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if len(panes) != 1 || panes[0].ID != "%0" || panes[0].Width != 80 {
-		t.Errorf("panes = %+v, want the scripted %%0", panes)
+	if len(panes) != 1 || panes[0].ID != "%0" || panes[0].UUID != "u-0" || panes[0].Width != 80 {
+		t.Errorf("panes = %+v, want the scripted %%0 with uuid", panes)
 	}
 }
 
 func TestStaticUIServed(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(New(newFakeClient(), "testsess", testUIFS()).Handler())
+	ts := httptest.NewServer(New(newFakeSource(), testUIFS()).Handler())
 	defer ts.Close()
 	resp := testGet(t, ts.URL+"/")
 	defer resp.Body.Close() //nolint:errcheck // test teardown
@@ -190,10 +137,10 @@ func TestStaticUIServed(t *testing.T) {
 
 func TestPaneWSRoundTrip(t *testing.T) {
 	t.Parallel()
-	fake := newFakeClient()
-	ts := httptest.NewServer(New(fake, "testsess", testUIFS()).Handler())
+	source := newFakeSource()
+	ts := httptest.NewServer(New(source, testUIFS()).Handler())
 	defer ts.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/pane/0"
@@ -206,17 +153,17 @@ func TestPaneWSRoundTrip(t *testing.T) {
 	}
 	defer conn.CloseNow() //nolint:errcheck // test teardown
 
-	// First frame is the capture-pane seed.
+	// First frame is the capture seed.
 	_, seed, err := conn.Read(ctx)
 	if err != nil {
 		t.Fatalf("read seed: %v", err)
 	}
-	if !strings.Contains(string(seed), "seeded line") {
+	if !strings.Contains(string(seed), "seeded screen") {
 		t.Errorf("seed frame = %q, want the scripted capture", seed)
 	}
 
-	// Live pane bytes flow hub -> socket.
-	fake.events <- control.Event{Kind: control.EventOutput, PaneID: "%0", Data: []byte("live-bytes")}
+	// Live pane bytes flow subscription -> socket.
+	source.feed <- []byte("live-bytes")
 	_, live, err := conn.Read(ctx)
 	if err != nil {
 		t.Fatalf("read live: %v", err)
@@ -230,7 +177,7 @@ func TestPaneWSRoundTrip(t *testing.T) {
 		t.Fatalf("write keystrokes: %v", writeErr)
 	}
 	select {
-	case sent := <-fake.sent:
+	case sent := <-source.sent:
 		if string(sent) != "ls\r" {
 			t.Errorf("SendKeys got %q, want ls\\r", sent)
 		}
@@ -238,21 +185,41 @@ func TestPaneWSRoundTrip(t *testing.T) {
 		t.Fatal("keystrokes never reached SendKeys")
 	}
 
-	// Hub shutdown (tmux gone) closes the socket.
-	close(fake.events)
+	// Subscription close (pane death / mirror stop) closes the socket.
+	close(source.feed)
 	_, _, err = conn.Read(ctx)
 	if err == nil {
-		t.Error("read after hub shutdown succeeded, want close")
+		t.Error("read after subscription close succeeded, want close")
 	}
 }
 
 func TestPaneWSRejectsBadID(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(New(newFakeClient(), "testsess", testUIFS()).Handler())
+	ts := httptest.NewServer(New(newFakeSource(), testUIFS()).Handler())
 	defer ts.Close()
 	resp := testGet(t, ts.URL+"/ws/pane/abc")
 	defer resp.Body.Close() //nolint:errcheck // test teardown
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestPaneWSUnknownPaneCloses(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(New(newFakeSource(), testUIFS()).Handler())
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/pane/99"
+	conn, handshake, err := websocket.Dial(ctx, wsURL, nil)
+	if handshake != nil && handshake.Body != nil {
+		_ = handshake.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.CloseNow() //nolint:errcheck // test teardown
+	if _, _, err := conn.Read(ctx); err == nil {
+		t.Error("read on unknown pane succeeded, want immediate close")
 	}
 }

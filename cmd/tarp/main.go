@@ -24,6 +24,8 @@ import (
 
 	"github.com/aaronmyatt/tarp/internal/assert"
 	"github.com/aaronmyatt/tarp/internal/control"
+	"github.com/aaronmyatt/tarp/internal/mirror"
+	"github.com/aaronmyatt/tarp/internal/record"
 	"github.com/aaronmyatt/tarp/internal/server"
 	"github.com/aaronmyatt/tarp/ui"
 )
@@ -304,29 +306,53 @@ func cmdMirror(args []string, stdout, stderr io.Writer) int {
 	session := resolveSession(fs.Arg(0))
 	assert.Always(session != "", "resolved session name must be non-empty")
 
-	client, err := control.NewSession(session, control.Options{})
+	dir, ok := dataDir()
+	if !ok {
+		_, _ = fmt.Fprintln(stderr, "tarp: cannot resolve data dir (see `tarp doctor`)")
+		return 1
+	}
+	store, err := record.Open(dir)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "tarp: %v\n", err)
 		return 1
 	}
-	code := runMirror(client, session, *addr, *noOpen, stdout, stderr)
+	client, err := control.NewSession(session, control.Options{})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "tarp: %v\n", err)
+		_ = store.Close()
+		return 1
+	}
+	code := runMirror(client, store, session, *addr, *noOpen, stdout, stderr)
+	// Shutdown order (design §10 rule 5): runMirror already stopped the WS
+	// server and the mirror hub; now drain + fsync casts and finalize the
+	// db, and only then detach the control client.
+	if err := store.Close(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "tarp: finalize recordings: %v\n", err)
+	}
 	_ = client.Close() // reap; the exit story was already told
 	return code
 }
 
-// runMirror serves until interrupt or tmux death; split from cmdMirror to
-// keep both inside the 60-line budget.
-func runMirror(client *control.Client, session, addr string, noOpen bool, stdout, stderr io.Writer) int {
+// runMirror assembles mirror + server and serves until interrupt or tmux
+// death; split from cmdMirror to keep both inside the 60-line budget.
+func runMirror(
+	client *control.Client, store *record.Store, session, addr string,
+	noOpen bool, stdout, stderr io.Writer,
+) int {
 	assert.Always(client != nil, "runMirror requires a client")
-	assert.Always(session != "", "runMirror requires a session")
+	assert.Always(store != nil, "runMirror requires a store")
 
-	srv := server.New(client, session, ui.Dist())
+	mir := mirror.New(client, store, session)
+	mir.Start()
+	defer mir.Stop() // before store.Close in cmdMirror: rule 5 ordering
+
+	srv := server.New(mir, ui.Dist())
 	if err := srv.Listen(addr); err != nil {
 		_, _ = fmt.Fprintf(stderr, "tarp: %v\n", err)
 		return 1
 	}
 	url := "http://" + srv.Addr()
-	_, _ = fmt.Fprintf(stdout, "tarp: mirroring session %q\n", session)
+	_, _ = fmt.Fprintf(stdout, "tarp: mirroring session %q, recording to casts\n", session)
 	_, _ = fmt.Fprintf(stdout, "tarp: board at %s (Ctrl-C to stop)\n", url)
 	if !noOpen {
 		openBrowser(url, stderr)

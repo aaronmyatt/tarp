@@ -1,8 +1,7 @@
 //go:build integration
 
-// Real-tmux integration: the full M1 path — daemon, WS, command mux, pty and
-// back — on an isolated tmux server (-L, -f /dev/null). Same convention as
-// internal/control: everything needing live tmux sits behind this build tag.
+// Real-tmux integration: the full M2 stack — control client, mirror,
+// recorder, daemon, WS — on an isolated tmux server (-L, -f /dev/null).
 package server_test
 
 import (
@@ -16,44 +15,86 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/aaronmyatt/tarp/internal/control"
+	"github.com/aaronmyatt/tarp/internal/mirror"
+	"github.com/aaronmyatt/tarp/internal/record"
 	"github.com/aaronmyatt/tarp/internal/server"
 )
 
 // maxWSFrames bounds the frame-consuming loop (Power of Ten rule 2).
 const maxWSFrames = 10000
 
-func TestM1EndToEnd(t *testing.T) {
-	sock := fmt.Sprintf("tarp-m1-%d", os.Getpid())
-	client, err := control.NewSession("tarp-m1", control.Options{SocketName: sock, ConfigFile: "/dev/null"})
+// stack is the assembled daemon minus main().
+type stack struct {
+	client *control.Client
+	store  *record.Store
+	mir    *mirror.Mirror
+	srv    *server.Server
+}
+
+func startStack(t *testing.T, name string) *stack {
+	t.Helper()
+	sock := fmt.Sprintf("%s-%d", name, os.Getpid())
+	client, err := control.NewSession(name, control.Options{SocketName: sock, ConfigFile: "/dev/null"})
 	if err != nil {
 		t.Fatalf("NewSession: %v", err)
 	}
-	defer client.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	defer func() { _, _ = client.Command(ctx, "kill-server") }()
-
-	srv := server.New(client, "tarp-m1", os.DirFS(t.TempDir()))
+	store, err := record.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("record.Open: %v", err)
+	}
+	mir := mirror.New(client, store, name)
+	mir.Start()
+	srv := server.New(mir, os.DirFS(t.TempDir()))
 	if err := srv.Listen("127.0.0.1:0"); err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = client.Command(ctx, "kill-server")
+		mir.Stop()
+		_ = store.Close()
+		_ = client.Close()
+	})
+	return &stack{client: client, store: store, mir: mir, srv: srv}
+}
+
+func TestM2EndToEnd(t *testing.T) {
+	st := startStack(t, "tarp-m2")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	serveCtx, stopServe := context.WithCancel(ctx)
 	defer stopServe()
 	serveDone := make(chan error, 1)
-	go func() { serveDone <- srv.Serve(serveCtx) }()
+	go func() { serveDone <- st.srv.Serve(serveCtx) }()
 
-	conn, _, err := websocket.Dial(ctx, "ws://"+srv.Addr()+"/ws/pane/0", nil)
+	// The mirror discovers the initial pane on its own scan.
+	var paneID string
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && paneID == "" { // bounded poll
+		metas, err := st.mir.Panes(ctx)
+		if err == nil && len(metas) == 1 {
+			paneID = metas[0].TmuxID
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if paneID == "" {
+		t.Fatal("mirror never discovered the initial pane")
+	}
+
+	conn, handshake, err := websocket.Dial(ctx, "ws://"+st.srv.Addr()+"/ws/pane/"+paneID[1:], nil)
+	if handshake != nil && handshake.Body != nil {
+		_ = handshake.Body.Close()
+	}
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	defer conn.CloseNow() //nolint:errcheck // test teardown
 
-	const marker = "tarp-m1-e2e-marker"
+	const marker = "tarp-m2-e2e-marker"
 	if err := conn.Write(ctx, websocket.MessageBinary, []byte("echo "+marker+"\r")); err != nil {
 		t.Fatalf("write keystrokes: %v", err)
 	}
-
-	// The pty echoes per-byte; accumulate frames until the marker appears.
 	var seen bytes.Buffer
 	found := false
 	for i := 0; i < maxWSFrames && !found; i++ {
@@ -80,18 +121,8 @@ func TestM1EndToEnd(t *testing.T) {
 }
 
 func TestListenRefusesNonLoopback(t *testing.T) {
-	sock := fmt.Sprintf("tarp-m1-bind-%d", os.Getpid())
-	client, err := control.NewSession("tarp-m1-bind", control.Options{SocketName: sock, ConfigFile: "/dev/null"})
-	if err != nil {
-		t.Fatalf("NewSession: %v", err)
-	}
-	defer client.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	defer func() { _, _ = client.Command(ctx, "kill-server") }()
-
-	srv := server.New(client, "tarp-m1-bind", os.DirFS(t.TempDir()))
-	if err := srv.Listen("0.0.0.0:0"); err == nil {
+	st := startStack(t, "tarp-m2-bind")
+	if err := st.srv.Listen("0.0.0.0:0"); err == nil {
 		t.Fatal("Listen(0.0.0.0) succeeded — this socket types into shells")
 	}
 }

@@ -8,14 +8,13 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/aaronmyatt/tarp/internal/assert"
-	"github.com/aaronmyatt/tarp/internal/control"
+	"github.com/aaronmyatt/tarp/internal/mirror"
 )
 
 const (
@@ -28,29 +27,27 @@ const (
 	shutdownTimeout = 5 * time.Second
 	// sendKeysTimeout bounds one keystroke batch's trip through the mux.
 	sendKeysTimeout = 5 * time.Second
-	// captureTimeout bounds the capture-pane seed on WS connect.
-	captureTimeout = 5 * time.Second
 	// maxKeystrokeBytes bounds one WS keystroke message; a human (or a paste)
 	// never legitimately exceeds this in one frame.
 	maxKeystrokeBytes = 8 << 10
-	// maxPaneListLines bounds the list-panes reply walk.
-	maxPaneListLines = 4096
 )
 
-// TmuxClient is the slice of the control client the server needs — an
-// interface so tests can fake tmux without spawning it. *control.Client
+// Source is the mirror-shaped dependency the server draws panes from — an
+// interface so tests can fake the whole tmux stack. *mirror.Mirror
 // implements it.
-type TmuxClient interface {
-	Command(ctx context.Context, command string) ([]string, error)
+type Source interface {
+	Panes(ctx context.Context) ([]mirror.PaneMeta, error)
+	Subscribe(paneID string) (*mirror.Subscription, bool)
+	Unsubscribe(sub *mirror.Subscription)
 	SendKeys(ctx context.Context, paneID string, data []byte) error
-	Events() <-chan control.Event
-	Done() <-chan struct{}
+	Capture(ctx context.Context, paneID string) ([]byte, error)
 }
 
 // PaneInfo is one live pane in the /api/panes reply (snake_case JSON is the
 // jq-facing convention, as with doctor).
 type PaneInfo struct {
 	ID      string `json:"id"`
+	UUID    string `json:"uuid"`
 	Command string `json:"command,omitempty"`
 	Width   int    `json:"width"`
 	Height  int    `json:"height"`
@@ -58,23 +55,17 @@ type PaneInfo struct {
 
 // Server is the HTTP+WS daemon face of one mirrored session (design §4.4).
 type Server struct {
-	client   TmuxClient
-	hub      *hub
+	source   Source
 	listener net.Listener
 	handler  http.Handler
-	session  string
 }
 
-// New builds the server and starts its fan-out hub. The hub goroutine ends
-// when the control client's event stream closes.
-func New(client TmuxClient, session string, uiFS fs.FS) *Server {
-	assert.Always(client != nil, "server requires a control client")
-	assert.Always(session != "", "server requires a session name")
+// New builds the server over a running mirror.
+func New(source Source, uiFS fs.FS) *Server {
+	assert.Always(source != nil, "server requires a pane source")
 	assert.Always(uiFS != nil, "server requires a UI filesystem")
 
-	s := &Server{client: client, session: session, hub: newHub(client.Events())}
-	go s.hub.run()
-
+	s := &Server{source: source}
 	// Method-qualified patterns: https://pkg.go.dev/net/http#ServeMux
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/panes", s.handlePanes)
@@ -135,22 +126,21 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
-// handlePanes lists the mirrored session's live panes.
+// handlePanes lists the mirrored session's live panes from the registry —
+// no tmux round trip; the mirror already owns this truth.
 func (s *Server) handlePanes(w http.ResponseWriter, r *http.Request) {
-	assert.Always(s.client != nil, "handlePanes requires a client")
-	// Ref: https://man.openbsd.org/tmux#list-panes
-	command := "list-panes -t " + s.session + " -F '#{pane_id} #{pane_width} #{pane_height} #{pane_current_command}'"
-	lines, err := s.client.Command(r.Context(), command)
+	assert.Always(s.source != nil, "handlePanes requires a source")
+	metas, err := s.source.Panes(r.Context())
 	if err != nil {
-		http.Error(w, "list-panes: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "panes: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	assert.Alwaysf(len(lines) <= maxPaneListLines, "list-panes returned %d lines", len(lines))
-	panes := make([]PaneInfo, 0, len(lines))
-	for _, line := range lines { // bounded: len asserted above
-		if pane, ok := parsePaneLine(line); ok {
-			panes = append(panes, pane)
-		}
+	panes := make([]PaneInfo, 0, len(metas))
+	for _, meta := range metas { // bounded by the mirror's registry cap
+		panes = append(panes, PaneInfo{
+			ID: meta.TmuxID, UUID: meta.UUID, Command: meta.Command,
+			Width: meta.Width, Height: meta.Height,
+		})
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(panes); err != nil {
@@ -177,12 +167,12 @@ func (s *Server) handlePaneWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow() //nolint:errcheck // teardown of an already-dying connection
 
-	sub, live := s.hub.subscribe(paneID)
+	sub, live := s.source.Subscribe(paneID)
 	if !live {
-		_ = conn.Close(websocket.StatusGoingAway, "tmux is gone") // socket teardown; nothing to salvage
+		_ = conn.Close(websocket.StatusGoingAway, "pane is gone") // socket teardown
 		return
 	}
-	defer s.hub.unsubscribe(sub)
+	defer s.source.Unsubscribe(sub)
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -192,21 +182,16 @@ func (s *Server) handlePaneWS(w http.ResponseWriter, r *http.Request) {
 }
 
 // seedPane sends the pane's current visible screen so the terminal isn't
-// blank until new output arrives. Subscribe-first ordering means bytes can
-// be duplicated across seed and stream but never lost; the gap-free splice
-// is M2's seeding work (design §4.2).
+// blank until new output arrives. Best-effort: the recorder's gap-free seed
+// is the mirror's job; this one only feeds first paint.
 func (s *Server) seedPane(ctx context.Context, conn *websocket.Conn, paneID string) {
 	assert.Always(conn != nil, "seedPane requires a connection")
 	assert.Always(strings.HasPrefix(paneID, "%"), "pane id must carry its sigil")
-	captureCtx, cancel := context.WithTimeout(ctx, captureTimeout)
-	defer cancel()
-	// -e keeps escape sequences; -p prints to stdout (our reply block).
-	// Ref: https://man.openbsd.org/tmux#capture-pane
-	lines, err := s.client.Command(captureCtx, "capture-pane -e -p -t "+paneID)
-	if err != nil {
-		return // seed is best-effort; the live stream still flows
+	screen, err := s.source.Capture(ctx, paneID)
+	if err != nil || len(screen) == 0 {
+		return
 	}
-	_ = conn.Write(ctx, websocket.MessageBinary, []byte(strings.Join(lines, "\r\n")+"\r\n"))
+	_ = conn.Write(ctx, websocket.MessageBinary, screen) // best effort; live stream follows
 }
 
 // readKeystrokes is the WS read pump. Non-terminating until the connection
@@ -225,7 +210,7 @@ func (s *Server) readKeystrokes(ctx context.Context, cancel context.CancelFunc, 
 			continue // ignore empty and absurd frames rather than trusting them
 		}
 		sendCtx, sendCancel := context.WithTimeout(ctx, sendKeysTimeout)
-		err = s.client.SendKeys(sendCtx, paneID, data)
+		err = s.source.SendKeys(sendCtx, paneID, data)
 		sendCancel()
 		if err != nil {
 			return
@@ -233,14 +218,14 @@ func (s *Server) readKeystrokes(ctx context.Context, cancel context.CancelFunc, 
 	}
 }
 
-// writePaneBytes is the WS write pump: hub chunks out to the socket until
-// the subscriber channel closes or the connection dies.
-func (s *Server) writePaneBytes(ctx context.Context, conn *websocket.Conn, sub *subscriber) {
+// writePaneBytes is the WS write pump: mirror chunks out to the socket until
+// the subscription closes (pane death, mirror stop) or the connection dies.
+func (s *Server) writePaneBytes(ctx context.Context, conn *websocket.Conn, sub *mirror.Subscription) {
 	assert.Always(conn != nil, "writePaneBytes requires a connection")
-	assert.Always(sub != nil, "writePaneBytes requires a subscriber")
+	assert.Always(sub != nil, "writePaneBytes requires a subscription")
 	for {
 		select {
-		case data, open := <-sub.ch:
+		case data, open := <-sub.C:
 			if !open {
 				_ = conn.Close(websocket.StatusGoingAway, "pane stream ended") // teardown
 				return
@@ -252,34 +237,6 @@ func (s *Server) writePaneBytes(ctx context.Context, conn *websocket.Conn, sub *
 			return
 		}
 	}
-}
-
-// list-panes format fields: id, width, height are required; command follows
-// when the pane has one.
-const (
-	paneRequiredFields    = 3
-	paneFieldsWithCommand = 4
-)
-
-// parsePaneLine parses one "%id width height command" list-panes line.
-// External data: malformed lines are skipped, not asserted on.
-func parsePaneLine(line string) (PaneInfo, bool) {
-	fields := strings.Fields(line)
-	if len(fields) < paneRequiredFields || !strings.HasPrefix(fields[0], "%") {
-		return PaneInfo{}, false
-	}
-	width, werr := strconv.Atoi(fields[1])
-	height, herr := strconv.Atoi(fields[2])
-	if werr != nil || herr != nil || width <= 0 || height <= 0 {
-		return PaneInfo{}, false
-	}
-	pane := PaneInfo{ID: fields[0], Width: width, Height: height}
-	if len(fields) >= paneFieldsWithCommand {
-		pane.Command = fields[3]
-	}
-	assert.Always(pane.ID != "", "parsed pane must have an id")
-	assert.Always(pane.Width > 0 && pane.Height > 0, "parsed pane must have a size")
-	return pane, true
 }
 
 // validPanePathID accepts the {id} path segment: bare ASCII digits (the "%"
