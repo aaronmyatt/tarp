@@ -13,6 +13,18 @@ import (
 const (
 	// captureTimeout bounds seed/browser capture-pane round trips.
 	captureTimeout = 15 * time.Second
+	// Undertaker mode (design §4.2): checkpoint a pane after this much
+	// output silence (debounced) ...
+	checkpointSilence = 2 * time.Second
+	// ... and at least this often while output keeps flowing.
+	checkpointEvery = 30 * time.Second
+	// checkpointSweepEvery is the hub's scheduling tick; it bounds how stale
+	// the silence/periodic checks can be, not how often captures run.
+	checkpointSweepEvery = 1 * time.Second
+	// scanEvery is a slow safety-net rescan on top of the event-driven ones:
+	// it refreshes pane metadata (a pane that started running vim emits no
+	// topology event) and catches a death whose event tarp somehow missed.
+	scanEvery = 5 * time.Second
 	// maxSeedBufBytes bounds bytes buffered per pane while its scrollback
 	// capture is in flight. Overflow doesn't drop live bytes — it abandons
 	// the capture (pre-subscribe scrollback) instead; see handleOutput.
@@ -40,6 +52,12 @@ type Recorder interface {
 	PaneBorn(pane record.PaneRecord) error
 	Output(uuid string, t time.Time, data []byte)
 	PaneDied(uuid string, t time.Time) error
+	// Checkpoint stores an undertaker-mode capture (design §4.2); the
+	// freshest one becomes a dead pane's snapshot base.
+	Checkpoint(uuid string, t time.Time, ansi []byte) error
+	// PaneUpdated refreshes mutable metadata (command, cwd) so a ghost
+	// records what its pane was last doing.
+	PaneUpdated(uuid, command, cwd string) error
 }
 
 // PaneMeta is the registry's public view of one live pane. (Field order is
@@ -70,6 +88,7 @@ type Mirror struct {
 	panesCh     chan panesRequest
 	scanCh      chan scanResult
 	seedCh      chan seedResult
+	cpCh        chan checkpointResult
 	stopping    chan struct{}
 	done        chan struct{}
 	session     string
@@ -89,6 +108,7 @@ func New(client Client, recorder Recorder, session string) *Mirror {
 		panesCh:     make(chan panesRequest),
 		scanCh:      make(chan scanResult, 1),
 		seedCh:      make(chan seedResult, maxPanes),
+		cpCh:        make(chan checkpointResult, maxPanes),
 		stopping:    make(chan struct{}),
 		done:        make(chan struct{}),
 	}

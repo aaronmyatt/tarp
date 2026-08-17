@@ -25,11 +25,19 @@ type pane struct {
 	// gets scrollback first, then the buffer. seedAbandoned marks a buffer
 	// overflow: the buffer was flushed early and the capture, when it lands,
 	// is discarded — live bytes always outrank pre-subscribe history.
-	seedBuf       []bufChunk
-	meta          PaneMeta
-	seedBufBytes  int
-	seeding       bool
-	seedAbandoned bool
+	seedBuf []bufChunk
+	// Undertaker-mode bookkeeping (design §4.2): dirty means output since
+	// the last checkpoint; cpStartOutput freezes lastOutput at capture
+	// launch so output racing the capture keeps the pane dirty.
+	lastOutput     time.Time
+	lastCheckpoint time.Time
+	cpStartOutput  time.Time
+	meta           PaneMeta
+	seedBufBytes   int
+	seeding        bool
+	seedAbandoned  bool
+	dirty          bool
+	cpInFlight     bool
 	// dying: death was detected while the capture was still in flight; the
 	// recorder close-out waits for the seed to resolve so bytes stay ordered.
 	dying bool
@@ -40,6 +48,7 @@ type pane struct {
 type hubState struct {
 	panes        map[string]*pane      // by tmux id
 	pending      map[string][]bufChunk // output for panes no scan has named yet
+	lastScan     time.Time
 	pendingBytes int
 	scanInFlight bool
 	scanDirty    bool
@@ -50,6 +59,8 @@ type hubState struct {
 func (m *Mirror) run() {
 	st := &hubState{panes: make(map[string]*pane), pending: make(map[string][]bufChunk)}
 	m.startScan(st)
+	sweep := time.NewTicker(checkpointSweepEvery)
+	defer sweep.Stop()
 	for {
 		select {
 		case ev, open := <-m.client.Events():
@@ -62,6 +73,10 @@ func (m *Mirror) run() {
 			m.handleScan(st, res)
 		case res := <-m.seedCh:
 			m.handleSeed(st, res)
+		case res := <-m.cpCh:
+			m.handleCheckpoint(st, res)
+		case <-sweep.C:
+			m.sweepCheckpoints(st)
 		case req := <-m.subscribeCh:
 			m.handleSubscribe(st, req)
 		case sub := <-m.unsubCh:
@@ -107,6 +122,8 @@ func (m *Mirror) handleOutput(st *hubState, ev control.Event) {
 		m.stashPending(st, ev, now)
 		return
 	}
+	p.lastOutput = now
+	p.dirty = true
 	if p.seeding {
 		p.seedBuf = append(p.seedBuf, bufChunk{t: now, data: ev.Data})
 		p.seedBufBytes += len(ev.Data)
@@ -157,15 +174,39 @@ func (m *Mirror) reconcile(st *hubState, scanned []scannedPane) {
 	alive := make(map[string]scannedPane, len(scanned))
 	for _, sp := range scanned {
 		alive[sp.tmuxID] = sp
-		if st.panes[sp.tmuxID] == nil {
+		p := st.panes[sp.tmuxID]
+		if p == nil {
 			m.birth(st, sp)
+			continue
 		}
+		m.refresh(p, sp)
 	}
 	for tmuxID, p := range st.panes { // bounded: registry <= maxPanes
 		if _, ok := alive[tmuxID]; !ok && !p.dying {
 			m.bury(st, p)
 		}
 	}
+}
+
+// refresh updates a known pane's mutable facts from a scan. Size changes
+// stay registry-only (the cast header records the size at birth); a changed
+// command or cwd is persisted so the pane's ghost says what it was last
+// doing. Panes are commonly first scanned mid-fork, still reporting the
+// forking process, so this is the normal path to an accurate name.
+func (m *Mirror) refresh(p *pane, sp scannedPane) {
+	assert.Always(p != nil, "refresh requires a registered pane")
+	assert.Always(p.meta.TmuxID == sp.tmuxID, "refresh must match the same pane")
+	p.meta.Width = sp.width
+	p.meta.Height = sp.height
+	p.meta.PID = sp.pid
+	if p.meta.Command == sp.command && p.meta.CWD == sp.cwd {
+		return
+	}
+	p.meta.Command = sp.command
+	p.meta.CWD = sp.cwd
+	// Metadata is cosmetic next to the cast; a failed update dims a future
+	// ghost's label without endangering any recorded byte.
+	_ = m.recorder.PaneUpdated(p.meta.UUID, sp.command, sp.cwd)
 }
 
 // birth registers a pane: recorder row + cast first, then the gap-free seed
@@ -179,9 +220,10 @@ func (m *Mirror) birth(st *hubState, sp scannedPane) {
 			Command: sp.command, CWD: sp.cwd, PID: sp.pid,
 			Width: sp.width, Height: sp.height, FirstSeen: now,
 		},
-		subs:    make(map[*Subscription]struct{}),
-		seeding: true,
-		seedBuf: st.pending[sp.tmuxID], // output that beat the scan; also in the capture
+		subs:           make(map[*Subscription]struct{}),
+		seeding:        true,
+		seedBuf:        st.pending[sp.tmuxID], // output that beat the scan; also in the capture
+		lastCheckpoint: now,                   // "since birth", so the periodic clock starts sane
 	}
 	for _, c := range p.seedBuf { // bounded by maxSeedBufBytes stash cap
 		p.seedBufBytes += len(c.data)
@@ -255,6 +297,51 @@ func (m *Mirror) flushSeedBuf(p *pane) {
 	}
 	p.seedBuf = nil
 	p.seedBufBytes = 0
+}
+
+// sweepCheckpoints launches undertaker-mode captures (design §4.2): a pane
+// is checkpointed once its output has been silent for checkpointSilence
+// (debounced — an unchanged screen is never re-captured) or has been running
+// hot for checkpointEvery. Single-flight per pane.
+func (m *Mirror) sweepCheckpoints(st *hubState) {
+	assert.Always(st != nil, "sweep requires hub state")
+	assert.Alwaysf(len(st.panes) <= maxPanes, "registry overflow: %d", len(st.panes))
+	now := time.Now()
+	if now.Sub(st.lastScan) >= scanEvery {
+		m.startScan(st) // safety-net rescan; single-flight, so this coalesces
+	}
+	for _, p := range st.panes { // bounded by maxPanes (asserted)
+		if !p.dirty || p.cpInFlight || p.seeding || p.dying {
+			continue
+		}
+		silent := now.Sub(p.lastOutput) >= checkpointSilence
+		overdue := now.Sub(p.lastCheckpoint) >= checkpointEvery
+		if !silent && !overdue {
+			continue
+		}
+		p.cpInFlight = true
+		p.cpStartOutput = p.lastOutput
+		m.startCheckpointCapture(p.meta.TmuxID, p.meta.UUID)
+	}
+}
+
+// handleCheckpoint stores a finished capture. Results for panes that died or
+// were reborn meanwhile are dropped: their death snapshot already settled.
+func (m *Mirror) handleCheckpoint(st *hubState, res checkpointResult) {
+	p := st.panes[res.tmuxID]
+	if p == nil || p.meta.UUID != res.uuid {
+		return
+	}
+	assert.Always(p.cpInFlight, "checkpoint result without a capture in flight")
+	p.cpInFlight = false
+	if res.err != nil {
+		return // pane may be mid-death; the next sweep retries if it lives
+	}
+	// A checkpoint that fails to store only dims a future ghost; unlike the
+	// cast path it does not break the never-lose-bytes invariant.
+	_ = m.recorder.Checkpoint(p.meta.UUID, res.t, res.ansi)
+	p.lastCheckpoint = res.t
+	p.dirty = p.lastOutput.After(p.cpStartOutput)
 }
 
 // handleSubscribe attaches a browser to a pane's byte stream.

@@ -83,6 +83,20 @@ func (r *fakeRecorder) PaneDied(uuid string, _ time.Time) error {
 	return nil
 }
 
+func (r *fakeRecorder) Checkpoint(uuid string, _ time.Time, ansi []byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ops = append(r.ops, recorderOp{kind: "checkpoint", uuid: uuid, data: ansi})
+	return nil
+}
+
+func (r *fakeRecorder) PaneUpdated(uuid, command, _ string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ops = append(r.ops, recorderOp{kind: "updated", uuid: uuid, data: []byte(command)})
+	return nil
+}
+
 func (r *fakeRecorder) snapshot() []recorderOp {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -244,6 +258,86 @@ func TestSubscribeDeliversLiveBytes(t *testing.T) {
 
 	if _, ok := m.Subscribe("%99"); ok {
 		t.Error("Subscribe on unknown pane succeeded")
+	}
+}
+
+func TestCheckpointAfterSilence(t *testing.T) {
+	t.Parallel()
+	m, client, rec := startMirror(t)
+
+	client.scans <- []string{scanLinePane0}
+	eventually(t, "pane registered", func() bool {
+		metas, err := m.Panes(t.Context())
+		return err == nil && len(metas) == 1
+	})
+	client.caps <- []string{} // seed resolves with empty scrollback
+
+	// Output makes the pane dirty; after checkpointSilence of quiet the
+	// sweep must launch an undertaker capture (the next caps reply).
+	client.events <- control.Event{Kind: control.EventOutput, PaneID: "%0", Data: []byte("activity")}
+	client.caps <- []string{"CHECKPOINT-SCREEN"}
+
+	eventually(t, "checkpoint recorded", func() bool {
+		for _, op := range rec.snapshot() {
+			if op.kind == "checkpoint" && strings.Contains(string(op.data), "CHECKPOINT-SCREEN") {
+				return true
+			}
+		}
+		return false
+	})
+
+	// A clean (non-dirty) pane must not be re-captured: no further capture
+	// request should be consumed while the pane stays silent.
+	client.caps <- []string{"MUST-NOT-BE-CONSUMED"}
+	time.Sleep(2 * checkpointSweepEvery)
+	for _, op := range rec.snapshot() {
+		if op.kind == "checkpoint" && strings.Contains(string(op.data), "MUST-NOT-BE-CONSUMED") {
+			t.Fatal("clean pane was re-checkpointed")
+		}
+	}
+}
+
+func TestMetadataRefreshOnRescan(t *testing.T) {
+	t.Parallel()
+	m, client, rec := startMirror(t)
+
+	// First sight catches the pane mid-fork, still reporting "tmux".
+	client.scans <- []string{"%0 100 80 24 tmux /tmp"}
+	eventually(t, "pane registered", func() bool {
+		metas, err := m.Panes(t.Context())
+		return err == nil && len(metas) == 1 && metas[0].Command == "tmux"
+	})
+	client.caps <- []string{}
+
+	// A later scan sees the real command; the registry and catalog follow.
+	client.events <- control.Event{Kind: control.EventWindowAdd, WindowID: "@1"}
+	client.scans <- []string{"%0 100 90 30 vim /work"}
+	eventually(t, "metadata refreshed", func() bool {
+		metas, err := m.Panes(t.Context())
+		if err != nil || len(metas) != 1 {
+			return false
+		}
+		return metas[0].Command == "vim" && metas[0].CWD == "/work" &&
+			metas[0].Width == 90 && metas[0].Height == 30
+	})
+	eventually(t, "catalog told about the new command", func() bool {
+		for _, op := range rec.snapshot() {
+			if op.kind == "updated" && string(op.data) == "vim" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// The pane must not be re-born by the rescan: one cast, not two.
+	births := 0
+	for _, op := range rec.snapshot() {
+		if op.kind == "born" {
+			births++
+		}
+	}
+	if births != 1 {
+		t.Errorf("births = %d, want exactly 1 across rescans", births)
 	}
 }
 

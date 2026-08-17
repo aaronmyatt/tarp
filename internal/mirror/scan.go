@@ -50,6 +50,15 @@ type seedResult struct {
 	scrollback []byte
 }
 
+// checkpointResult reports a completed undertaker capture to the hub.
+type checkpointResult struct {
+	err    error
+	t      time.Time
+	uuid   string
+	tmuxID string
+	ansi   []byte
+}
+
 // startScan launches a pane discovery scan unless one is already in flight,
 // in which case the request is remembered (single-flight + dirty bit): scans
 // coalesce under event storms instead of piling up.
@@ -60,6 +69,7 @@ func (m *Mirror) startScan(st *hubState) {
 		return
 	}
 	st.scanInFlight = true
+	st.lastScan = time.Now()
 	go m.scan()
 }
 
@@ -115,6 +125,27 @@ func parseScanLine(line string) (scannedPane, bool) {
 	assert.Always(sp.tmuxID != "", "parsed pane has an id")
 	assert.Always(sp.width > 0 && sp.height > 0, "parsed pane has a size")
 	return sp, true
+}
+
+// startCheckpointCapture snapshots the pane's screen + scrollback off the
+// hub goroutine; the hub stores it via handleCheckpoint.
+func (m *Mirror) startCheckpointCapture(tmuxID, paneUUID string) {
+	assert.Always(tmuxID != "", "checkpoint capture requires a tmux id")
+	assert.Always(paneUUID != "", "checkpoint capture requires a pane uuid")
+	captured := time.Now()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), captureTimeout)
+		defer cancel()
+		lines, err := m.client.Command(ctx, "capture-pane -e -p -S - -t "+tmuxID)
+		res := checkpointResult{err: err, t: captured, uuid: paneUUID, tmuxID: tmuxID}
+		if err == nil {
+			res.ansi = joinCaptureLines(lines)
+		}
+		select {
+		case m.cpCh <- res:
+		case <-m.stopping:
+		}
+	}()
 }
 
 // startSeedCapture fetches the pane's full scrollback (-S -) off the hub
