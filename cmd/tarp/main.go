@@ -15,12 +15,17 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aaronmyatt/tarp/internal/assert"
 	"github.com/aaronmyatt/tarp/internal/control"
+	"github.com/aaronmyatt/tarp/internal/server"
+	"github.com/aaronmyatt/tarp/ui"
 )
 
 // maxVersionLen bounds every string scan in version parsing so all loops have
@@ -52,6 +57,10 @@ const maxEchoEvents = 10000
 
 // echoMarker is the string echo-test types and then watches for in %output.
 const echoMarker = "tarp-M0-roundtrip"
+
+// defaultSession is mirrored when no session is named and none can be
+// detected from $TMUX; new-session -A creates it on first use.
+const defaultSession = "tarp"
 
 const usageText = `tarp — Terminal Archive & Replay Pad
 
@@ -97,9 +106,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "tarp %s: not implemented yet (lands in M2-M4)\n", cmd)
 		return 1
 	default:
-		// Bare `tarp [session]` mirrors a session (design §8); lands in M1.
-		_, _ = fmt.Fprintln(stderr, "tarp: mirroring not implemented yet (lands in M1)")
-		return 1
+		// Bare `tarp [flags] [session]` mirrors a session (design §8).
+		return cmdMirror(args, stdout, stderr)
 	}
 }
 
@@ -278,6 +286,119 @@ func watchEchoMarker(ctx context.Context, client *control.Client, pane string, s
 	}
 	_, _ = fmt.Fprintf(stderr, "echo-test: marker not seen within %d events\n", maxEchoEvents)
 	return 1
+}
+
+// cmdMirror is M1's `tarp [flags] [session]`: attach a control client, serve
+// the board on loopback, open the browser, run until Ctrl-C or tmux dies.
+func cmdMirror(args []string, stdout, stderr io.Writer) int {
+	assert.Always(stdout != nil, "cmdMirror requires a non-nil stdout")
+	assert.Always(stderr != nil, "cmdMirror requires a non-nil stderr")
+
+	fs := flag.NewFlagSet("mirror", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	addr := fs.String("addr", server.DefaultAddr, "listen address (loopback only)")
+	noOpen := fs.Bool("no-open", false, "do not open the browser")
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+	session := resolveSession(fs.Arg(0))
+	assert.Always(session != "", "resolved session name must be non-empty")
+
+	client, err := control.NewSession(session, control.Options{})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "tarp: %v\n", err)
+		return 1
+	}
+	code := runMirror(client, session, *addr, *noOpen, stdout, stderr)
+	_ = client.Close() // reap; the exit story was already told
+	return code
+}
+
+// runMirror serves until interrupt or tmux death; split from cmdMirror to
+// keep both inside the 60-line budget.
+func runMirror(client *control.Client, session, addr string, noOpen bool, stdout, stderr io.Writer) int {
+	assert.Always(client != nil, "runMirror requires a client")
+	assert.Always(session != "", "runMirror requires a session")
+
+	srv := server.New(client, session, ui.Dist())
+	if err := srv.Listen(addr); err != nil {
+		_, _ = fmt.Fprintf(stderr, "tarp: %v\n", err)
+		return 1
+	}
+	url := "http://" + srv.Addr()
+	_, _ = fmt.Fprintf(stdout, "tarp: mirroring session %q\n", session)
+	_, _ = fmt.Fprintf(stdout, "tarp: board at %s (Ctrl-C to stop)\n", url)
+	if !noOpen {
+		openBrowser(url, stderr)
+	}
+
+	// SIGINT/SIGTERM cancel the serve context for a graceful shutdown.
+	// Ref: https://pkg.go.dev/os/signal#NotifyContext
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		select {
+		case <-client.Done(): // tmux went away; the mirror has nothing to show
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+	if err := srv.Serve(ctx); err != nil {
+		_, _ = fmt.Fprintf(stderr, "tarp: serve: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintln(stdout, "tarp: stopped")
+	return 0
+}
+
+// resolveSession picks the session to mirror: the explicit argument, else —
+// when run from inside tmux — the session the user is looking at, else the
+// default "tarp" (created on attach by new-session -A). The one-off exec is
+// bootstrap, before any control client exists; the no-per-command-exec rule
+// (design §4.1) governs the streaming path, not this.
+func resolveSession(arg string) string {
+	if arg != "" {
+		return arg
+	}
+	// $TMUX is set for processes inside a tmux client.
+	// Ref: https://man.openbsd.org/tmux#ENVIRONMENT
+	if os.Getenv("TMUX") == "" {
+		return defaultSession
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), doctorTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "tmux", "display-message", "-p", "#S").Output()
+	if err != nil {
+		return defaultSession
+	}
+	name := strings.TrimSpace(string(out))
+	if name == "" {
+		return defaultSession
+	}
+	return name
+}
+
+// openBrowser best-effort opens url in the user's default browser; failures
+// only cost the user a manual click on the printed URL.
+func openBrowser(url string, stderr io.Writer) {
+	assert.Always(strings.HasPrefix(url, "http://"), "openBrowser expects the printed loopback URL")
+	assert.Always(stderr != nil, "openBrowser requires a stderr")
+	var opener string
+	switch runtime.GOOS {
+	case "darwin":
+		opener = "open" // https://ss64.com/mac/open.html
+	case "linux":
+		opener = "xdg-open" // https://www.freedesktop.org/wiki/Software/xdg-utils/
+	default:
+		return // the printed URL is the fallback UX
+	}
+	//nolint:gosec // G204: fixed opener binary; url is our own validated loopback address
+	cmd := exec.CommandContext(context.Background(), opener, url)
+	if err := cmd.Start(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "tarp: could not open browser: %v\n", err)
+		return
+	}
+	go func() { _ = cmd.Wait() }() // reap; the opener's exit code changes nothing
 }
 
 // parseTmuxVersion extracts major/minor from `tmux -V` output, e.g.

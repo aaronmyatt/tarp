@@ -44,12 +44,28 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - run: tmux -V
       - run: go test -race -tags integration ./...
-      - run: CGO_ENABLED=0 go build -trimpath -o bin/tarp ./cmd/tarp
+      # Full artifact: Vite build embedded via -tags ui (design §4.6).
+      - run: npm ci
+        working-directory: ui
+      - run: npm run build
+        working-directory: ui
+      - run: CGO_ENABLED=0 go build -trimpath -tags ui -o bin/tarp ./cmd/tarp
       # doctor's JSON report is a stable interface; jq -e fails the job if
       # .ok is false. Ref: https://jqlang.org/manual/#invoking-jq
       - run: bin/tarp doctor --json | jq -e '.ok'
       # The M0 demo end-to-end: mux in, %output back, on a real tmux server.
       - run: bin/tarp echo-test
+      # M1 daemon smoke: serve a real session, assert API JSON and that the
+      # embedded UI (not the stub) is what's served at /.
+      - run: |
+          bin/tarp -no-open tarp-ci &
+          sleep 2
+          curl -fsS http://127.0.0.1:7170/api/panes | jq -e 'length >= 1 and (.[0].id | startswith("%"))'
+          curl -fsS http://127.0.0.1:7170/ | grep -q 'src="/assets/'
+          kill %1
