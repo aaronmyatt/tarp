@@ -99,8 +99,11 @@ linters:
       # Table-driven tests legitimately exceed 60 lines of cases, repeat
       # literal fixtures, use literal expected values that are not "magic
       # numbers", and build file paths from t.TempDir() (not tainted input).
+      # cyclop too: a test's branches are independent assertions, which adds
+      # complexity without making the test harder to verify as a unit.
       - path: _test\.go
         linters:
+          - cyclop
           - funlen
           - goconst
           - gosec

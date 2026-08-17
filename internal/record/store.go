@@ -156,6 +156,14 @@ func (s *Store) PaneDied(uuid string, t time.Time) error {
 	if err := s.exec(`INSERT INTO events (pane_id, ts, kind) VALUES (?, ?, 'died')`, uuid, t.UnixMilli()); err != nil {
 		return fmt.Errorf("record: insert died event: %w", err)
 	}
+	// The freshest checkpoint becomes the death snapshot's base (design
+	// §4.2: "the freshest checkpoint plus the cast tail is the death
+	// snapshot"); flagging it protects it from live-checkpoint pruning.
+	deathMark := `UPDATE snapshots SET is_death = 1
+		WHERE pane_id = ? AND ts = (SELECT MAX(ts) FROM snapshots WHERE pane_id = ?)`
+	if err := s.exec(deathMark, uuid, uuid); err != nil {
+		return fmt.Errorf("record: mark death snapshot: %w", err)
+	}
 	return castErr
 }
 
