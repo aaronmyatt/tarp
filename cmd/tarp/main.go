@@ -7,7 +7,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +20,7 @@ import (
 	"time"
 
 	"github.com/aaronmyatt/tarp/internal/assert"
+	"github.com/aaronmyatt/tarp/internal/control"
 )
 
 // maxVersionLen bounds every string scan in version parsing so all loops have
@@ -36,6 +40,19 @@ const decimalBase = 10
 // Power of Ten rule 2).
 const doctorTimeout = 5 * time.Second
 
+// exitUsage is the conventional exit code for bad command-line usage.
+const exitUsage = 2
+
+// echoTestTimeout bounds the whole M0 round-trip demo.
+const echoTestTimeout = 20 * time.Second
+
+// maxEchoEvents bounds echo-test's event loop (Power of Ten rule 2): a shell
+// prompt plus one echoed command is nowhere near this many pty writes.
+const maxEchoEvents = 10000
+
+// echoMarker is the string echo-test types and then watches for in %output.
+const echoMarker = "tarp-M0-roundtrip"
+
 const usageText = `tarp — Terminal Archive & Replay Pad
 
 Usage:
@@ -47,7 +64,9 @@ Usage:
   tarp exhume <ghost>     respawn: new tmux pane with recorded cwd/command
   tarp bake <ghost>       freeze ghost into static Excalidraw text/SVG
   tarp gc --keep <dur>    compact old casts
-  tarp doctor             check tmux version, data dir, board/db integrity
+  tarp doctor [--json]    check tmux version, data dir, board/db integrity
+  tarp echo-test          M0 demo: control-mode round trip through a scratch
+                          tmux session (created, typed into, then killed)
 `
 
 func main() {
@@ -71,7 +90,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprint(stdout, usageText) // best-effort write; rule 7 explicit discard
 		return 0
 	case "doctor":
-		return cmdDoctor(stdout, stderr)
+		return cmdDoctor(args[1:], stdout, stderr)
+	case "echo-test":
+		return cmdEchoTest(stdout, stderr)
 	case "ls", "grep", "replay", "exhume", "bake", "gc":
 		_, _ = fmt.Fprintf(stderr, "tarp %s: not implemented yet (lands in M2-M4)\n", cmd)
 		return 1
@@ -82,43 +103,181 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+// doctorReport is doctor's machine-readable result. CI asserts on it with
+// `tarp doctor --json | jq -e '.ok'` (see .github/workflows/ci.yml), so field
+// names are a stable interface.
+type doctorReport struct {
+	TmuxVersion string `json:"tmux_version,omitempty"`
+	TmuxError   string `json:"tmux_error,omitempty"`
+	DataDir     string `json:"data_dir,omitempty"`
+	TmuxOK      bool   `json:"tmux_ok"`
+	DataDirOK   bool   `json:"data_dir_ok"`
+	OK          bool   `json:"ok"`
+}
+
 // cmdDoctor verifies the environment tarp depends on: a runnable tmux at or
 // above the 3.2 hard floor (pause-mode flow control, design §4.1/§12) and a
-// resolvable data directory (design §6).
-func cmdDoctor(stdout, stderr io.Writer) int {
+// resolvable data directory (design §6). --json emits the report for scripts.
+func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	assert.Always(stdout != nil, "cmdDoctor requires a non-nil stdout")
 	assert.Always(stderr != nil, "cmdDoctor requires a non-nil stderr")
+
+	// Ref: https://pkg.go.dev/flag#NewFlagSet
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOut := fs.Bool("json", false, "emit a machine-readable JSON report")
+	if err := fs.Parse(args); err != nil {
+		return exitUsage // the flag package already printed the problem
+	}
+
+	report := gatherDoctorReport()
+	if *jsonOut {
+		// Encoder appends a newline — friendly to shell pipelines.
+		// Ref: https://pkg.go.dev/encoding/json#Encoder.Encode
+		if err := json.NewEncoder(stdout).Encode(report); err != nil {
+			_, _ = fmt.Fprintf(stderr, "doctor: encode report: %v\n", err)
+			return 1
+		}
+	} else {
+		renderDoctorText(report, stdout)
+	}
+	if report.OK {
+		return 0
+	}
+	return 1
+}
+
+// gatherDoctorReport runs the checks; rendering is the callers' concern.
+func gatherDoctorReport() doctorReport {
+	report := doctorReport{}
 
 	// Fixed binary name, resolved via $PATH — never a user-supplied path.
 	// Ref: https://pkg.go.dev/os/exec#CommandContext
 	ctx, cancel := context.WithTimeout(context.Background(), doctorTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "tmux", "-V").Output()
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "doctor: FAIL tmux not runnable: %v\n", err)
-		return 1
+	switch {
+	case err != nil:
+		report.TmuxError = fmt.Sprintf("tmux not runnable: %v", err)
+	default:
+		report.TmuxVersion = strings.TrimSpace(string(out))
+		major, minor, ok := parseTmuxVersion(report.TmuxVersion)
+		switch {
+		case !ok:
+			report.TmuxError = fmt.Sprintf("unparseable `tmux -V` output: %q", report.TmuxVersion)
+		// Hard floor: pause mode (`refresh-client -f pause-after`) shipped in 3.2.
+		// Ref: https://raw.githubusercontent.com/tmux/tmux/master/CHANGES
+		case major < 3 || (major == 3 && minor < 2):
+			report.TmuxError = fmt.Sprintf("tmux %d.%d found, need >= 3.2", major, minor)
+		default:
+			report.TmuxOK = true
+		}
 	}
-	version := strings.TrimSpace(string(out))
-	major, minor, ok := parseTmuxVersion(version)
-	if !ok {
-		_, _ = fmt.Fprintf(stderr, "doctor: FAIL unparseable `tmux -V` output: %q\n", version)
-		return 1
-	}
-	// Hard floor: pause mode (`refresh-client -f pause-after`) shipped in 3.2.
-	// Ref: https://raw.githubusercontent.com/tmux/tmux/master/CHANGES
-	if major < 3 || (major == 3 && minor < 2) {
-		_, _ = fmt.Fprintf(stderr, "doctor: FAIL tmux %d.%d found, need >= 3.2\n", major, minor)
-		return 1
-	}
-	_, _ = fmt.Fprintf(stdout, "doctor: OK   %s (>= 3.2)\n", version)
 
 	dir, ok := dataDir()
-	if !ok {
-		_, _ = fmt.Fprintln(stderr, "doctor: FAIL cannot resolve data dir (no $TARP_DATA_DIR, $XDG_DATA_HOME, or home)")
+	report.DataDir = dir
+	report.DataDirOK = ok
+
+	report.OK = report.TmuxOK && report.DataDirOK
+	assert.Always(!report.OK || report.TmuxError == "", "an OK report cannot carry a tmux error")
+	assert.Always(report.TmuxOK == (report.TmuxError == ""), "tmux_ok and tmux_error must agree")
+	return report
+}
+
+// renderDoctorText prints the human-readable report.
+func renderDoctorText(report doctorReport, stdout io.Writer) {
+	assert.Always(stdout != nil, "renderDoctorText requires a non-nil stdout")
+	assert.Always(report.TmuxOK || report.TmuxError != "", "a failed tmux check must carry a reason")
+	if report.TmuxOK {
+		_, _ = fmt.Fprintf(stdout, "doctor: OK   %s (>= 3.2)\n", report.TmuxVersion)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "doctor: FAIL %s\n", report.TmuxError)
+	}
+	if report.DataDirOK {
+		_, _ = fmt.Fprintf(stdout, "doctor: OK   data dir %s\n", report.DataDir)
+	} else {
+		_, _ = fmt.Fprintln(stdout, "doctor: FAIL cannot resolve data dir (no $TARP_DATA_DIR, $XDG_DATA_HOME, or home)")
+	}
+}
+
+// cmdEchoTest is the M0 demo (design §11): create a throwaway tmux session,
+// type into its pane via the control-mode command mux (`send-keys -H`), and
+// print the `%output` notifications until the typed marker comes back.
+// The session name embeds our pid, so it cannot collide with — and its
+// cleanup cannot harm — any session the user already has.
+func cmdEchoTest(stdout, stderr io.Writer) int {
+	assert.Always(stdout != nil, "cmdEchoTest requires a non-nil stdout")
+	assert.Always(stderr != nil, "cmdEchoTest requires a non-nil stderr")
+
+	session := fmt.Sprintf("tarp-echo-%d", os.Getpid())
+	client, err := control.NewSession(session, control.Options{})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "echo-test: %v\n", err)
 		return 1
 	}
-	_, _ = fmt.Fprintf(stdout, "doctor: OK   data dir %s\n", dir)
-	return 0
+	ctx, cancel := context.WithTimeout(context.Background(), echoTestTimeout)
+	defer cancel()
+
+	code := runEchoRoundTrip(ctx, client, session, stdout, stderr)
+	// Cleanup of our pid-unique session; best effort — the reply may race
+	// the session's death, and the demo verdict is already decided.
+	_, _ = client.Command(ctx, "kill-session -t "+session)
+	_ = client.Close()
+	return code
+}
+
+// runEchoRoundTrip does the typing and watching halves of the demo.
+func runEchoRoundTrip(ctx context.Context, client *control.Client, session string, stdout, stderr io.Writer) int {
+	assert.Always(client != nil, "runEchoRoundTrip requires a client")
+	assert.Always(session != "", "runEchoRoundTrip requires a session name")
+
+	panes, err := client.Command(ctx, "list-panes -t "+session+" -F '#{pane_id}'")
+	if err != nil || len(panes) == 0 {
+		_, _ = fmt.Fprintf(stderr, "echo-test: list-panes: %v (%d panes)\n", err, len(panes))
+		return 1
+	}
+	pane := panes[0]
+	_, _ = fmt.Fprintf(stdout, "echo-test: typing %q into pane %s of session %s\n", "echo "+echoMarker, pane, session)
+	err = client.SendKeys(ctx, pane, []byte("echo "+echoMarker+"\r"))
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "echo-test: send-keys: %v\n", err)
+		return 1
+	}
+	return watchEchoMarker(ctx, client, pane, stdout, stderr)
+}
+
+// watchEchoMarker consumes events until the typed marker echoes back in
+// %output. The pty echoes typed bytes back often one %output per byte, so the
+// marker is searched in the accumulated stream, not per event.
+func watchEchoMarker(ctx context.Context, client *control.Client, pane string, stdout, stderr io.Writer) int {
+	assert.Always(client != nil, "watchEchoMarker requires a client")
+	assert.Always(pane != "", "watchEchoMarker requires a pane id")
+
+	var seen bytes.Buffer
+	// Bounded event budget (Power of Ten rule 2); ctx bounds it in time too.
+	for range maxEchoEvents {
+		select {
+		case ev, open := <-client.Events():
+			if !open {
+				_, _ = fmt.Fprintln(stderr, "echo-test: tmux went away before the marker came back")
+				return 1
+			}
+			if ev.Kind != control.EventOutput || ev.PaneID != pane {
+				continue
+			}
+			_, _ = fmt.Fprintf(stdout, "echo-test: %%output %s %q\n", ev.PaneID, ev.Data)
+			seen.Write(ev.Data)
+			if bytes.Contains(seen.Bytes(), []byte(echoMarker)) {
+				_, _ = fmt.Fprintln(stdout, "echo-test: round trip confirmed")
+				return 0
+			}
+		case <-ctx.Done():
+			_, _ = fmt.Fprintf(stderr, "echo-test: timed out; saw %d output bytes\n", seen.Len())
+			return 1
+		}
+	}
+	_, _ = fmt.Fprintf(stderr, "echo-test: marker not seen within %d events\n", maxEchoEvents)
+	return 1
 }
 
 // parseTmuxVersion extracts major/minor from `tmux -V` output, e.g.

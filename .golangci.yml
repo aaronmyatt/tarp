@@ -34,6 +34,10 @@ linters:
     # TODO markers are allowed during active milestones; they are grepped in
     # review rather than failing the build:
     - godox
+    # Bans the idiomatic `if err := f(); err != nil` form — but that form
+    # scopes err to its handling block, which is exactly Power of Ten rule 6
+    # (smallest possible scope for data objects). The linter loses:
+    - noinlineerr
 
   settings:
     # Power of Ten rule 4: <= 60 lines per function.
@@ -42,9 +46,12 @@ linters:
       statements: 40
       ignore-comments: true
     # Power of Ten rule 1 (simple control flow): keep complexity low enough
-    # that every function is verifiable as a unit.
+    # that every function is verifiable as a unit. 15 (not the default 10)
+    # because flat protocol-dispatch switches (one case per tmux notification)
+    # count one branch per case yet each arm is trivial; gocognit below stays
+    # strict and is the guard against genuinely tangled nesting.
     cyclop:
-      max-complexity: 10
+      max-complexity: 15
     gocognit:
       min-complexity: 15
     nestif:
@@ -57,6 +64,10 @@ linters:
       check-blank: false
     govet:
       enable-all: true
+    # tmux wire-grammar tokens ("%output", "%begin", ...) stay as literals in
+    # the parser's dispatch switch — naming each one would hide the grammar.
+    goconst:
+      ignore-string-values: '^%'
     # Design §9: three meaningful deps, mechanically enforced. Adding a fourth
     # module import fails lint until this allowlist is deliberately amended.
     # Ref: https://golangci-lint.run/docs/linters/configuration/#depguard
@@ -72,6 +83,12 @@ linters:
             - modernc.org/sqlite
             - github.com/coder/websocket
             - github.com/google/uuid
+    # tarp's JSON (doctor reports, board API) is a CLI-and-jq surface;
+    # snake_case is that world's convention, not camelCase.
+    tagliatelle:
+      case:
+        rules:
+          json: snake
     # Every suppression must name its linter and carry a justification.
     nolintlint:
       require-explanation: true
@@ -79,11 +96,13 @@ linters:
 
   exclusions:
     rules:
-      # Table-driven tests legitimately exceed 60 lines of cases, and literal
-      # expected values are not "magic numbers".
+      # Table-driven tests legitimately exceed 60 lines of cases, repeat
+      # literal fixtures, and use literal expected values that are not
+      # "magic numbers".
       - path: _test\.go
         linters:
           - funlen
+          - goconst
           - mnd
 
 formatters:

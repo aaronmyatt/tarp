@@ -1,7 +1,8 @@
-# tarp CI — lint at the most pedantic setting, race-enabled tests, and a
-# CGO-off build proving the single-static-binary invariant (design §2).
-# The tmux 3.2/3.3/3.4/latest integration matrix (design §11) lands with M0's
-# golden-transcript tests; there is nothing real for it to exercise yet.
+# tarp CI — lint at the most pedantic setting, race-enabled tests, a CGO-off
+# build proving the single-static-binary invariant (design §2), and real-tmux
+# integration tests (//go:build integration). The distro tmux covers one
+# version; the full 3.2/3.3/3.4/latest source-built matrix (design §11) is
+# still to come.
 # Ref: https://docs.github.com/en/actions/writing-workflows
 name: ci
 
@@ -35,3 +36,20 @@ jobs:
           go-version-file: go.mod
       - run: go test -race ./...
       - run: CGO_ENABLED=0 go build -trimpath -o bin/tarp ./cmd/tarp
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - run: tmux -V
+      - run: go test -race -tags integration ./...
+      - run: CGO_ENABLED=0 go build -trimpath -o bin/tarp ./cmd/tarp
+      # doctor's JSON report is a stable interface; jq -e fails the job if
+      # .ok is false. Ref: https://jqlang.org/manual/#invoking-jq
+      - run: bin/tarp doctor --json | jq -e '.ok'
+      # The M0 demo end-to-end: mux in, %output back, on a real tmux server.
+      - run: bin/tarp echo-test
