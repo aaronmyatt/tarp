@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Excalidraw, convertToExcalidrawElements } from '@excalidraw/excalidraw'
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types'
 import type { ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types'
+import { GhostPane } from './GhostPane'
 import { LivePane } from './LivePane'
 import { bindingFromElement, fetchPanes, isTarpLink, tarpLink } from './tarp'
 import type { PaneInfo } from './tarp'
@@ -41,10 +42,38 @@ function buildElements(pane: PaneInfo, index: number): ExcalidrawElement[] {
       type: 'embeddable',
       link: tarpLink(pane.id),
       customData: {
-        tarp: { paneId: pane.id, status: 'live', width: pane.width, height: pane.height },
+        tarp: {
+          paneId: pane.id,
+          uuid: pane.uuid,
+          status: 'live',
+          width: pane.width,
+          height: pane.height,
+        },
       },
     },
   ]
+}
+
+// morphDeadToGhosts flips shapes whose pane vanished from the live registry
+// to ghost status (design §5: live → dying → ghost — the shape STAYS). Only
+// customData changes; geometry is untouched, so annotations keep their
+// anchors. Bumping version tells Excalidraw the element really changed.
+function morphDeadToGhosts(
+  scene: readonly ExcalidrawElement[],
+  liveIDs: ReadonlySet<string>,
+): { next: ExcalidrawElement[]; changed: boolean } {
+  let changed = false
+  const next = scene.map((el) => {
+    const binding = bindingFromElement(el)
+    if (binding === null || binding.status !== 'live' || liveIDs.has(binding.paneId)) return el
+    changed = true
+    return {
+      ...el,
+      version: el.version + 1,
+      customData: { tarp: { ...binding, status: 'ghost' as const } },
+    }
+  })
+  return { next, changed }
 }
 
 export default function App() {
@@ -66,14 +95,23 @@ export default function App() {
       }
       if (stopped) return
       const fresh = panes.filter((p) => !known.has(p.id))
-      if (fresh.length === 0) return
       const added = fresh.flatMap((pane) => {
         const index = known.size
         known.add(pane.id)
         return buildElements(pane, index)
       })
-      api.updateScene({ elements: [...api.getSceneElements(), ...added] })
-      if (known.size === added.length) api.scrollToContent(undefined, { fitToContent: true })
+      // Panes gone from the registry leave ghosts behind. A dead pane's id
+      // leaves `known` too: if tmux ever reuses it, that is a NEW pane.
+      const liveIDs = new Set(panes.map((p) => p.id))
+      for (const id of known) {
+        if (!liveIDs.has(id)) known.delete(id)
+      }
+      const { next, changed } = morphDeadToGhosts(api.getSceneElements(), liveIDs)
+      if (added.length === 0 && !changed) return
+      api.updateScene({ elements: [...next, ...added] })
+      if (known.size === fresh.length && added.length > 0) {
+        api.scrollToContent(undefined, { fitToContent: true })
+      }
     }
     void sync()
     const timer = setInterval(() => void sync(), PANE_POLL_MS)
@@ -90,8 +128,15 @@ export default function App() {
         validateEmbeddable={(link) => isTarpLink(link)}
         renderEmbeddable={(element) => {
           const binding = bindingFromElement(element)
-          if (binding === null || binding.status !== 'live') return null
-          return <LivePane paneId={binding.paneId} cols={binding.width} rows={binding.height} />
+          if (binding === null) return null
+          switch (binding.status) {
+            case 'live':
+              return <LivePane paneId={binding.paneId} cols={binding.width} rows={binding.height} />
+            case 'ghost':
+              return <GhostPane uuid={binding.uuid} cols={binding.width} rows={binding.height} />
+            case 'baked':
+              return null // baked ghosts become native elements in M4
+          }
         }}
       />
     </div>
