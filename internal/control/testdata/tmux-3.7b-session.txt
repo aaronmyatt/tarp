@@ -1,0 +1,78 @@
+%begin 1786974317 280 0
+%end 1786974317 280 0
+%window-add @0
+%sessions-changed
+%session-changed $0 golden
+%begin 1786974317 286 1
+%end 1786974317 286 1
+%output %0 echo "hi\134\134tarp é"\015
+%output %0 \012
+%output %0 \033[1m\033[7m%\033[27m\033[1m\033
+%output %0 [0m                
+%output %0                                       
+%output %0                    
+%output %0       \015 \015
+%output %0 \033k..4e/scratchpad\033\134
+%output %0 \033]7;file://oya.loca
+%output %0 l/private/tmp/claud
+%output %0 e-501/-Users-oya-ta
+%output %0 rp/76d49c7d-ea1e-47
+%output %0 51-a75c-39b6f9f4ab4
+%output %0 e/scratchpad\033\134
+%output %0 \015\033[0m\033[27m\033[24m\033[J\033
+%output %0 [01;32m➜  \033[36msc
+%output %0 ratchpad\033[00m \033[K\033
+%output %0 [?1h\033=\033[?2004h
+%output %0 e
+%output %0 \010ec
+%output %0 h
+%output %0 o
+%output %0  
+%output %0 "
+%output %0 h
+%output %0 i
+%output %0 \134
+%output %0 \134
+%output %0 t
+%output %0 a
+%output %0 r
+%output %0 p
+%output %0  
+%output %0 �
+%output %0 �
+%output %0 "
+%output %0 \033[?1l\033>
+%output %0 \033[?2004l\015\015\012
+%output %0 \033kecho\033\134hi\011arp é\015\012\033[1m\033[7m%\033[27m\033[1m\033[0m                                                                               \015 \015
+%output %0 \033k..4e/scratchpad\033\134
+%output %0 \033]7;file://oya.local/private/tmp/claude-501/-Users-oya-tarp/76d49c7d-ea1e-4751-a75c-39b6f9f4ab4e/scratchpad\033\134
+%output %0 \015\033[0m\033[27m\033[24m\033[J\033[01;32m➜  \033[36mscratchpad\033[00m \033[K
+%output %0 \033[?1h\033=
+%output %0 \033[?2004h
+%begin 1786974318 287 1
+%end 1786974318 287 1
+%window-pane-changed @0 %1
+%layout-change @0 c195,80x24,0,0[80x12,0,0,0,80x11,0,13,1] c195,80x24,0,0[80x12,0,0,0,80x11,0,13,1] *
+%output %0 \015\015\033[0m\033[27m\033[24m\033[J\033[01;32m➜  \033[36mscratchpad\033[00m 
+%output %1 \033[1m\033[7m%\033[27m\033[1m\033[0m                                                                               \015 \015
+%output %1 \033k..4e/scratchpad\033\134
+%output %1 \033]7;file://oya.local/private/tmp/claude-501/-Users-oya-tarp/76d49c7d-ea1e-4751-a75c-39b6f9f4ab4e/scratchpad\033\134
+%output %1 \015\033[0m\033[27m\033[24m\033[J\033[01;32m➜  \033[36mscratchpad\033[00m \033[K
+%output %1 \033[?1h\033=
+%output %1 \033[?2004h
+%begin 1786974319 290 1
+%0 7147 zsh
+%1 7189 zsh
+%end 1786974319 290 1
+%begin 1786974320 291 1
+%end 1786974320 291 1
+%layout-change @0 b25d,80x24,0,0,0 b25d,80x24,0,0,0 *
+%window-pane-changed @0 %0
+%output %0 \015\015\033[0m\033[27m\033[24m\033[J\033[01;32m➜  \033[36mscratchpad\033[00m 
+%begin 1786974321 294 1
+parse error: unknown command: bad-command-for-error-block
+%error 1786974321 294 1
+%begin 1786974322 295 1
+%end 1786974322 295 1
+%sessions-changed
+%exit
