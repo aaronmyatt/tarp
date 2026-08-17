@@ -1,0 +1,12 @@
+# Build output
+bin/
+
+# UI build tree (ui/dist is a build-time input to go:embed, rebuilt by CI)
+ui/node_modules/
+ui/dist/
+
+# Secrets stay in the environment (CLAUDE.md §3.1); template goes in .env.example
+.env
+
+# Editor/OS noise
+.DS_Store

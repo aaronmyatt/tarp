@@ -1,0 +1,11 @@
+#!/bin/sh
+# tarp pre-push hook — the expensive gate: full lint (zero-warning policy,
+# Power of Ten rule 10) and the race-enabled test suite. Pre-commit stays
+# fast; nothing unlinted or untested leaves the machine.
+# Ref: https://git-scm.com/docs/githooks#_pre_push
+set -eu
+
+golangci-lint run
+go test -race ./...
+
+exit 0

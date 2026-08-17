@@ -1,0 +1,98 @@
+# tarp lint policy — Power of Ten rule 10: "all compiler warnings enabled at
+# the compiler's most pedantic setting ... zero warnings." We therefore start
+# from EVERY linter golangci-lint ships and disable only with a written
+# justification. Zero findings is the merge bar; suppressions in code require
+# a //nolint:<linter> // <reason> comment (enforced by nolintlint below).
+# Config schema ref: https://golangci-lint.run/docs/configuration/file/
+version: "2"
+
+linters:
+  default: all
+  disable:
+    # Style-only churn that fights gofumpt's layout decisions (the formatter
+    # is the single authority on whitespace):
+    - nlreturn
+    - wsl # deprecated since v2.2, superseded by wsl_v5
+    - wsl_v5
+    # Deprecated since v2.12, superseded by gomodguard_v2; module policy is
+    # depguard's job here anyway:
+    - gomodguard
+    # Requires every struct literal to name all fields; wire/scene types
+    # (asciicast headers, Excalidraw elements) idiomatically zero-value most:
+    - exhaustruct
+    # Bans short names like i, n in bounded loops; TigerStyle itself uses them:
+    - varnamelen
+    # Forces concrete return types; conflicts with accept-interfaces-return-
+    # structs where the seam genuinely is an interface (io.Writer plumbing):
+    - ireturn
+    # Demands only static sentinel errors; tarp wraps dynamic tmux/fs errors
+    # with %w per stdlib convention (https://go.dev/blog/go1.13-errors):
+    - err113
+    # Blanket-wrapping every external error adds noise where the caller is
+    # main and the error is terminal; errorlint still enforces correct %w use:
+    - wrapcheck
+    # TODO markers are allowed during active milestones; they are grepped in
+    # review rather than failing the build:
+    - godox
+
+  settings:
+    # Power of Ten rule 4: <= 60 lines per function.
+    funlen:
+      lines: 60
+      statements: 40
+      ignore-comments: true
+    # Power of Ten rule 1 (simple control flow): keep complexity low enough
+    # that every function is verifiable as a unit.
+    cyclop:
+      max-complexity: 10
+    gocognit:
+      min-complexity: 15
+    nestif:
+      min-complexity: 3
+    # Power of Ten rule 7: every return value checked. check-blank stays off
+    # because the explicit `_, _ =` discard IS the rule's sanctioned
+    # "cast to (void)" for best-effort writes; banning it would force noise.
+    errcheck:
+      check-type-assertions: true
+      check-blank: false
+    govet:
+      enable-all: true
+    # Design §9: three meaningful deps, mechanically enforced. Adding a fourth
+    # module import fails lint until this allowlist is deliberately amended.
+    # Ref: https://golangci-lint.run/docs/linters/configuration/#depguard
+    depguard:
+      rules:
+        main:
+          list-mode: strict
+          files:
+            - $all
+          allow:
+            - $gostd
+            - github.com/aaronmyatt/tarp
+            - modernc.org/sqlite
+            - github.com/coder/websocket
+            - github.com/google/uuid
+    # Every suppression must name its linter and carry a justification.
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+  exclusions:
+    rules:
+      # Table-driven tests legitimately exceed 60 lines of cases, and literal
+      # expected values are not "magic numbers".
+      - path: _test\.go
+        linters:
+          - funlen
+          - mnd
+
+formatters:
+  # gofumpt: the popular stricter superset of gofmt's canonical style.
+  # Ref: https://github.com/mvdan/gofumpt
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/aaronmyatt/tarp

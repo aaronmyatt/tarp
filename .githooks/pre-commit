@@ -1,0 +1,55 @@
+#!/bin/sh
+# tarp pre-commit hook — enforces the single-slice commit rule and cheap,
+# deterministic checks. Installed once per clone via `make hooks`, which sets
+# core.hooksPath (ref: https://git-scm.com/docs/githooks).
+#
+# Slice rule: a commit may touch AT MOST ONE vertical slice (internal/control,
+# internal/mirror, internal/record, internal/server, internal/board, ui/).
+# Shared files (cmd/, internal/assert/, configs at the repo root) may ride
+# along with any single slice — they are cross-cutting by design and pay for
+# it with heavier documentation requirements.
+#
+# Escape hatch for the rare genuinely cross-slice change (justify it in the
+# commit message):  TARP_ALLOW_CROSS_SLICE=1 git commit ...
+#
+# POSIX sh, no bashisms: macOS ships bash 3.2 and users may have sh=dash.
+set -eu
+
+staged=$(git diff --cached --name-only --diff-filter=ACMRD)
+if [ -z "$staged" ]; then
+    exit 0
+fi
+
+# Map each staged path to its slice name; non-slice (shared) paths map to
+# nothing. sed prints only on successful substitution (the p flag).
+slices=$(printf '%s\n' "$staged" \
+    | sed -n -E -e 's#^internal/(control|mirror|record|server|board)/.*#\1#p' \
+                -e 's#^ui/.*#ui#p' \
+    | sort -u)
+slice_count=$(printf '%s' "$slices" | grep -c . || true)
+
+if [ "$slice_count" -gt 1 ] && [ "${TARP_ALLOW_CROSS_SLICE:-0}" != "1" ]; then
+    echo "pre-commit: commit touches $slice_count slices; the limit is 1." >&2
+    printf '%s\n' "$slices" | sed 's/^/  - /' >&2
+    echo "Split the commit per slice, or for a genuinely cross-cutting change:" >&2
+    echo "  TARP_ALLOW_CROSS_SLICE=1 git commit ..." >&2
+    exit 1
+fi
+
+# Cheap deterministic checks on Go changes; the full linter runs in pre-push
+# and CI. `golangci-lint fmt --diff` exits non-zero when formatting is needed.
+if printf '%s\n' "$staged" | grep -q '\.go$'; then
+    if command -v golangci-lint >/dev/null 2>&1; then
+        golangci-lint fmt --diff
+    else
+        unformatted=$(gofmt -l .)
+        if [ -n "$unformatted" ]; then
+            echo "pre-commit: gofmt needed on:" >&2
+            printf '%s\n' "$unformatted" | sed 's/^/  - /' >&2
+            exit 1
+        fi
+    fi
+    go vet ./...
+fi
+
+exit 0
