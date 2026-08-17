@@ -97,12 +97,13 @@ linters:
   exclusions:
     rules:
       # Table-driven tests legitimately exceed 60 lines of cases, repeat
-      # literal fixtures, and use literal expected values that are not
-      # "magic numbers".
+      # literal fixtures, use literal expected values that are not "magic
+      # numbers", and build file paths from t.TempDir() (not tainted input).
       - path: _test\.go
         linters:
           - funlen
           - goconst
+          - gosec
           - mnd
 
 formatters:
