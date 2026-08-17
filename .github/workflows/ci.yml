@@ -61,11 +61,22 @@ jobs:
       - run: bin/tarp doctor --json | jq -e '.ok'
       # The M0 demo end-to-end: mux in, %output back, on a real tmux server.
       - run: bin/tarp echo-test
-      # M1 daemon smoke: serve a real session, assert API JSON and that the
-      # embedded UI (not the stub) is what's served at /.
+      # Daemon smoke: serve a real session, assert the pane API, the embedded
+      # UI (not the stub) at /, and the M3 ghost path — kill a pane, then
+      # require it to appear in /api/ghosts with a snapshot of its screen.
       - run: |
           bin/tarp -no-open tarp-ci &
           sleep 2
           curl -fsS http://127.0.0.1:7170/api/panes | jq -e 'length >= 1 and (.[0].id | startswith("%"))'
           curl -fsS http://127.0.0.1:7170/ | grep -q 'src="/assets/'
+          tmux split-window -t tarp-ci
+          sleep 3
+          VICTIM_ID=$(curl -fsS http://127.0.0.1:7170/api/panes | jq -r '.[1].id')
+          VICTIM_UUID=$(curl -fsS http://127.0.0.1:7170/api/panes | jq -r '.[1].uuid')
+          tmux send-keys -t "$VICTIM_ID" 'echo CI-GHOST-MARKER' Enter
+          sleep 4
+          tmux kill-pane -t "$VICTIM_ID"
+          sleep 3
+          curl -fsS http://127.0.0.1:7170/api/ghosts | jq -e --arg u "$VICTIM_UUID" 'any(.uuid == $u)'
+          curl -fsS "http://127.0.0.1:7170/api/ghost/$VICTIM_UUID/snapshot" | grep -q CI-GHOST-MARKER
           kill %1

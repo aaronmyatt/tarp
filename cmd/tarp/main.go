@@ -346,7 +346,7 @@ func runMirror(
 	mir.Start()
 	defer mir.Stop() // before store.Close in cmdMirror: rule 5 ordering
 
-	srv := server.New(mir, ui.Dist())
+	srv := server.New(mir, store, ui.Dist())
 	if err := srv.Listen(addr); err != nil {
 		_, _ = fmt.Fprintf(stderr, "tarp: %v\n", err)
 		return 1

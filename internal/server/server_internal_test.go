@@ -14,6 +14,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/aaronmyatt/tarp/internal/mirror"
+	"github.com/aaronmyatt/tarp/internal/record"
 )
 
 // fakeSource fakes the mirror: fixed pane list, hand-fed subscription
@@ -57,6 +58,41 @@ func (f *fakeSource) SendKeys(_ context.Context, _ string, data []byte) error {
 
 func (f *fakeSource) Capture(_ context.Context, _ string) ([]byte, error) {
 	return f.seed, nil
+}
+
+// fakeGhosts scripts the catalog side.
+type fakeGhosts struct {
+	ghosts   []record.GhostInfo
+	snapshot []byte
+}
+
+func (f *fakeGhosts) Ghosts(_ context.Context) ([]record.GhostInfo, error) {
+	return append([]record.GhostInfo(nil), f.ghosts...), nil
+}
+
+func (f *fakeGhosts) DeathSnapshot(_ context.Context, uuid string) ([]byte, error) {
+	for _, g := range f.ghosts {
+		if g.UUID == uuid {
+			return f.snapshot, nil
+		}
+	}
+	return nil, record.ErrNoGhost
+}
+
+const testGhostUUID = "0b7e7a67-9d3c-4a8e-9f21-3f6a1c2d4e5f"
+
+func newFakeGhosts() *fakeGhosts {
+	return &fakeGhosts{
+		ghosts: []record.GhostInfo{{
+			UUID: testGhostUUID, TmuxID: "%7", Session: "t", Command: "vim",
+			CWD: "/tmp", FirstSeen: 1000, DiedAt: 9000,
+		}},
+		snapshot: []byte("GHOST-SCREEN\r\ntail"),
+	}
+}
+
+func testServer() *Server {
+	return New(newFakeSource(), newFakeGhosts(), testUIFS())
 }
 
 func testUIFS() fstest.MapFS {
@@ -107,7 +143,7 @@ func TestValidPanePathID(t *testing.T) {
 
 func TestPanesEndpoint(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(New(newFakeSource(), testUIFS()).Handler())
+	ts := httptest.NewServer(testServer().Handler())
 	defer ts.Close()
 
 	resp := testGet(t, ts.URL+"/api/panes")
@@ -126,7 +162,7 @@ func TestPanesEndpoint(t *testing.T) {
 
 func TestStaticUIServed(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(New(newFakeSource(), testUIFS()).Handler())
+	ts := httptest.NewServer(testServer().Handler())
 	defer ts.Close()
 	resp := testGet(t, ts.URL+"/")
 	defer resp.Body.Close() //nolint:errcheck // test teardown
@@ -135,10 +171,75 @@ func TestStaticUIServed(t *testing.T) {
 	}
 }
 
+func TestGhostsEndpoint(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(testServer().Handler())
+	defer ts.Close()
+
+	resp := testGet(t, ts.URL+"/api/ghosts")
+	defer resp.Body.Close() //nolint:errcheck // test teardown
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var ghosts []GhostInfo
+	if err := json.NewDecoder(resp.Body).Decode(&ghosts); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(ghosts) != 1 || ghosts[0].UUID != testGhostUUID || ghosts[0].ID != "%7" || ghosts[0].DiedAt != 9000 {
+		t.Errorf("ghosts = %+v, want the scripted dead vim pane", ghosts)
+	}
+}
+
+func TestGhostSnapshotEndpoint(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(testServer().Handler())
+	defer ts.Close()
+
+	resp := testGet(t, ts.URL+"/api/ghost/"+testGhostUUID+"/snapshot")
+	defer resp.Body.Close() //nolint:errcheck // test teardown
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	body := make([]byte, 64)
+	n, _ := resp.Body.Read(body)
+	if !strings.Contains(string(body[:n]), "GHOST-SCREEN") {
+		t.Errorf("snapshot body = %q, want the scripted screen", body[:n])
+	}
+
+	missing := testGet(t, ts.URL+"/api/ghost/00000000-0000-4000-8000-000000000000/snapshot")
+	defer missing.Body.Close() //nolint:errcheck // test teardown
+	if missing.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown ghost status = %d, want 404", missing.StatusCode)
+	}
+
+	invalid := testGet(t, ts.URL+"/api/ghost/../../etc/passwd/snapshot")
+	defer invalid.Body.Close() //nolint:errcheck // test teardown
+	if invalid.StatusCode != http.StatusBadRequest && invalid.StatusCode != http.StatusNotFound &&
+		invalid.StatusCode != http.StatusMovedPermanently {
+		t.Errorf("traversal uuid status = %d, want rejection", invalid.StatusCode)
+	}
+}
+
+func TestValidUUID(t *testing.T) {
+	t.Parallel()
+	if !validUUID(testGhostUUID) {
+		t.Errorf("validUUID(%q) = false, want true", testGhostUUID)
+	}
+	bad := []string{
+		"", "short", strings.ToUpper(testGhostUUID), "0b7e7a67x9d3c-4a8e-9f21-3f6a1c2d4e5f",
+		"../../../etc/passwd/x/y/z/aaaaaaaaaaaa",
+	}
+	for _, s := range bad {
+		if validUUID(s) {
+			t.Errorf("validUUID(%q) = true, want false", s)
+		}
+	}
+}
+
 func TestPaneWSRoundTrip(t *testing.T) {
 	t.Parallel()
 	source := newFakeSource()
-	ts := httptest.NewServer(New(source, testUIFS()).Handler())
+	ts := httptest.NewServer(New(source, newFakeGhosts(), testUIFS()).Handler())
 	defer ts.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -195,7 +296,7 @@ func TestPaneWSRoundTrip(t *testing.T) {
 
 func TestPaneWSRejectsBadID(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(New(newFakeSource(), testUIFS()).Handler())
+	ts := httptest.NewServer(testServer().Handler())
 	defer ts.Close()
 	resp := testGet(t, ts.URL+"/ws/pane/abc")
 	defer resp.Body.Close() //nolint:errcheck // test teardown
@@ -206,7 +307,7 @@ func TestPaneWSRejectsBadID(t *testing.T) {
 
 func TestPaneWSUnknownPaneCloses(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(New(newFakeSource(), testUIFS()).Handler())
+	ts := httptest.NewServer(testServer().Handler())
 	defer ts.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

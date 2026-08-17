@@ -15,6 +15,7 @@ import (
 
 	"github.com/aaronmyatt/tarp/internal/assert"
 	"github.com/aaronmyatt/tarp/internal/mirror"
+	"github.com/aaronmyatt/tarp/internal/record"
 )
 
 const (
@@ -43,6 +44,24 @@ type Source interface {
 	Capture(ctx context.Context, paneID string) ([]byte, error)
 }
 
+// GhostSource is the catalog-shaped dependency for dead panes (design §5).
+// *record.Store implements it; both methods are safe from handler goroutines.
+type GhostSource interface {
+	Ghosts(ctx context.Context) ([]record.GhostInfo, error)
+	DeathSnapshot(ctx context.Context, uuid string) ([]byte, error)
+}
+
+// GhostInfo is one dead pane in the /api/ghosts reply.
+type GhostInfo struct {
+	UUID      string `json:"uuid"`
+	ID        string `json:"id"` // tmux id at time of death; may be reused by tmux
+	Session   string `json:"session"`
+	Command   string `json:"command,omitempty"`
+	CWD       string `json:"cwd,omitempty"`
+	FirstSeen int64  `json:"first_seen"` // unix ms
+	DiedAt    int64  `json:"died_at"`    // unix ms
+}
+
 // PaneInfo is one live pane in the /api/panes reply (snake_case JSON is the
 // jq-facing convention, as with doctor).
 type PaneInfo struct {
@@ -56,19 +75,23 @@ type PaneInfo struct {
 // Server is the HTTP+WS daemon face of one mirrored session (design §4.4).
 type Server struct {
 	source   Source
+	ghosts   GhostSource
 	listener net.Listener
 	handler  http.Handler
 }
 
-// New builds the server over a running mirror.
-func New(source Source, uiFS fs.FS) *Server {
+// New builds the server over a running mirror and the recording catalog.
+func New(source Source, ghosts GhostSource, uiFS fs.FS) *Server {
 	assert.Always(source != nil, "server requires a pane source")
+	assert.Always(ghosts != nil, "server requires a ghost source")
 	assert.Always(uiFS != nil, "server requires a UI filesystem")
 
-	s := &Server{source: source}
+	s := &Server{source: source, ghosts: ghosts}
 	// Method-qualified patterns: https://pkg.go.dev/net/http#ServeMux
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/panes", s.handlePanes)
+	mux.HandleFunc("GET /api/ghosts", s.handleGhosts)
+	mux.HandleFunc("GET /api/ghost/{uuid}/snapshot", s.handleGhostSnapshot)
 	mux.HandleFunc("GET /ws/pane/{id}", s.handlePaneWS)
 	mux.Handle("GET /", http.FileServerFS(uiFS))
 	s.handler = mux
@@ -146,6 +169,54 @@ func (s *Server) handlePanes(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(panes); err != nil {
 		return // client went away mid-write; nothing sane to send anymore
 	}
+}
+
+// handleGhosts lists dead panes from the catalog.
+func (s *Server) handleGhosts(w http.ResponseWriter, r *http.Request) {
+	assert.Always(s.ghosts != nil, "handleGhosts requires a ghost source")
+	records, err := s.ghosts.Ghosts(r.Context())
+	if err != nil {
+		http.Error(w, "ghosts: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	ghosts := make([]GhostInfo, 0, len(records))
+	for _, g := range records { // bounded by the catalog query's LIMIT
+		ghosts = append(ghosts, GhostInfo{
+			UUID: g.UUID, ID: g.TmuxID, Session: g.Session, Command: g.Command,
+			CWD: g.CWD, FirstSeen: g.FirstSeen, DiedAt: g.DiedAt,
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(ghosts); err != nil {
+		return // client went away mid-write
+	}
+}
+
+// handleGhostSnapshot serves a ghost's final screen (freshest checkpoint +
+// cast tail) as raw ANSI bytes for a read-only terminal to render.
+func (s *Server) handleGhostSnapshot(w http.ResponseWriter, r *http.Request) {
+	assert.Always(s.ghosts != nil, "handleGhostSnapshot requires a ghost source")
+	uuid := r.PathValue("uuid")
+	if !validUUID(uuid) {
+		http.Error(w, "invalid ghost uuid", http.StatusBadRequest)
+		return
+	}
+	snapshot, err := s.ghosts.DeathSnapshot(r.Context(), uuid)
+	if errors.Is(err, record.ErrNoGhost) {
+		http.Error(w, "no such ghost", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		http.Error(w, "snapshot: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	// Raw terminal bytes for xterm.js to interpret, never HTML: the
+	// octet-stream type plus nosniff keeps browsers from guessing otherwise.
+	// Ref: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Content-Type-Options
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	//nolint:gosec // G705: ANSI bytes from tarp's own catalog, served as octet-stream, never rendered as HTML
+	_, _ = w.Write(snapshot) // best effort; rule 7 explicit discard
 }
 
 // handlePaneWS bridges one browser to one pane: write pump streams pane
@@ -247,6 +318,31 @@ func validPanePathID(id string) bool {
 	}
 	for i := range len(id) { // bounded by the length check above
 		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// uuidShape is the canonical 8-4-4-4-12 UUID layout: 'x' marks a lowercase
+// hex digit, '-' marks a literal hyphen.
+const uuidShape = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+
+// validUUID accepts only the canonical lowercase-hex UUID form that tarp
+// itself generates, so nothing else can reach the catalog or filesystem.
+func validUUID(s string) bool {
+	if len(s) != len(uuidShape) {
+		return false
+	}
+	for i := range len(uuidShape) { // bounded by the fixed shape
+		c := s[i]
+		if uuidShape[i] == '-' {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}

@@ -44,7 +44,7 @@ func startStack(t *testing.T, name string) *stack {
 	}
 	mir := mirror.New(client, store, name)
 	mir.Start()
-	srv := server.New(mir, os.DirFS(t.TempDir()))
+	srv := server.New(mir, store, os.DirFS(t.TempDir()))
 	if err := srv.Listen("127.0.0.1:0"); err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
