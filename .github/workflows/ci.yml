@@ -79,4 +79,23 @@ jobs:
           sleep 3
           curl -fsS http://127.0.0.1:7170/api/ghosts | jq -e --arg u "$VICTIM_UUID" 'any(.uuid == $u)'
           curl -fsS "http://127.0.0.1:7170/api/ghost/$VICTIM_UUID/snapshot" | grep -q CI-GHOST-MARKER
+          # M4: the cast is servable, the board round-trips, and search finds
+          # what was typed.
+          curl -fsS "http://127.0.0.1:7170/api/cast/$VICTIM_UUID" | head -1 | jq -e '.version == 2'
+          SESSION=$(curl -fsS http://127.0.0.1:7170/api/session | jq -r .session)
+          curl -fsS -X PUT -H 'Content-Type: application/json' \
+            -d '{"type":"excalidraw","version":2,"elements":[{"id":"ci-ink"}]}' \
+            "http://127.0.0.1:7170/api/board/$SESSION"
+          curl -fsS "http://127.0.0.1:7170/api/board/$SESSION" | jq -e '.elements[0].id == "ci-ink"'
+          curl -fsS "http://127.0.0.1:7170/api/search?q=CI-GHOST-MARKER" | jq -e 'length >= 1'
           kill %1
+          wait %1 || true
+      # The CLI reads the same data dir the daemon just wrote, with no daemon
+      # running (design §6: the CLI is never locked out).
+      - run: |
+          bin/tarp ls | grep -q ghost
+          bin/tarp grep CI-GHOST-MARKER
+          GHOST=$(bin/tarp ls --ghosts | head -1 | cut -d' ' -f1)
+          bin/tarp replay --speed=100 "$GHOST" >/dev/null
+          bin/tarp gc --keep 24h --dry-run | grep -q 'would remove'
+          bin/tarp --version

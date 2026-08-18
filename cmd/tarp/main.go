@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/aaronmyatt/tarp/internal/assert"
+	"github.com/aaronmyatt/tarp/internal/board"
 	"github.com/aaronmyatt/tarp/internal/control"
 	"github.com/aaronmyatt/tarp/internal/mirror"
 	"github.com/aaronmyatt/tarp/internal/record"
@@ -64,20 +65,46 @@ const echoMarker = "tarp-M0-roundtrip"
 // detected from $TMUX; new-session -A creates it on first use.
 const defaultSession = "tarp"
 
+// Subcommand names, so the dispatcher, the usage text, and the tests all
+// refer to one spelling.
+const (
+	cmdNameLs       = "ls"
+	cmdNameGrep     = "grep"
+	cmdNameReplay   = "replay"
+	cmdNameExhume   = "exhume"
+	cmdNameBake     = "bake"
+	cmdNameGC       = "gc"
+	cmdNameDoctor   = "doctor"
+	cmdNameEchoTest = "echo-test"
+)
+
+// version and commit are stamped by goreleaser's ldflags (see
+// .goreleaser.yaml); they stay "dev"/"none" for local builds. Package-level
+// vars are how -X works — there is no other injection point.
+//
+//nolint:gochecknoglobals // ldflags -X can only target package-level vars
+var (
+	version = "dev"
+	commit  = "none"
+)
+
 const usageText = `tarp — Terminal Archive & Replay Pad
 
 Usage:
   tarp [session]          mirror session (default: current/only; create if
                           missing), serve on 127.0.0.1:7170, open browser
-  tarp ls                 live panes + ghosts, with board positions
+  tarp ls [--ghosts]      live panes + ghosts
   tarp grep <query>       full-text search across all recorded history
   tarp replay <pane>      play a cast in the terminal
-  tarp exhume <ghost>     respawn: new tmux pane with recorded cwd/command
-  tarp bake <ghost>       freeze ghost into static Excalidraw text/SVG
-  tarp gc --keep <dur>    compact old casts
+  tarp exhume <ghost>     respawn: new tmux pane in the recorded cwd
+  tarp bake <ghost>       freeze ghost into a static Excalidraw text element
+  tarp gc --keep <dur>    compact old casts (--purge, --dry-run)
   tarp doctor [--json]    check tmux version, data dir, board/db integrity
-  tarp echo-test          M0 demo: control-mode round trip through a scratch
-                          tmux session (created, typed into, then killed)
+  tarp echo-test          control-mode round trip through a scratch tmux
+                          session (created, typed into, then killed)
+
+Panes are named by uuid prefix, as printed by ls and grep (e.g. 3b86c88a).
+Casts are plain asciicast v2 files: asciinema play works on them too.
 `
 
 func main() {
@@ -100,13 +127,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "-h", "--help", "help":
 		_, _ = fmt.Fprint(stdout, usageText) // best-effort write; rule 7 explicit discard
 		return 0
-	case "doctor":
+	case "-v", "--version", "version":
+		_, _ = fmt.Fprintf(stdout, "tarp %s (%s)\n", version, commit)
+		return 0
+	case cmdNameDoctor:
 		return cmdDoctor(args[1:], stdout, stderr)
-	case "echo-test":
+	case cmdNameEchoTest:
 		return cmdEchoTest(stdout, stderr)
-	case "ls", "grep", "replay", "exhume", "bake", "gc":
-		_, _ = fmt.Fprintf(stderr, "tarp %s: not implemented yet (lands in M2-M4)\n", cmd)
-		return 1
+	case cmdNameLs:
+		return cmdLs(args[1:], stdout, stderr)
+	case cmdNameGrep:
+		return cmdGrep(args[1:], stdout, stderr)
+	case cmdNameReplay:
+		return cmdReplay(args[1:], stdout, stderr)
+	case cmdNameExhume:
+		return cmdExhume(args[1:], stdout, stderr)
+	case cmdNameBake:
+		return cmdBake(args[1:], stdout, stderr)
+	case cmdNameGC:
+		return cmdGC(args[1:], stdout, stderr)
 	default:
 		// Bare `tarp [flags] [session]` mirrors a session (design §8).
 		return cmdMirror(args, stdout, stderr)
@@ -316,13 +355,22 @@ func cmdMirror(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "tarp: %v\n", err)
 		return 1
 	}
+	boards, err := board.Open(dir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "tarp: %v\n", err)
+		_ = store.Close()
+		return 1
+	}
 	client, err := control.NewSession(session, control.Options{})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "tarp: %v\n", err)
 		_ = store.Close()
 		return 1
 	}
-	code := runMirror(client, store, session, *addr, *noOpen, stdout, stderr)
+	code := runMirror(mirrorDeps{
+		client: client, store: store, boards: boards,
+		session: session, addr: *addr, noOpen: *noOpen,
+	}, stdout, stderr)
 	// Shutdown order (design §10 rule 5): runMirror already stopped the WS
 	// server and the mirror hub; now drain + fsync casts and finalize the
 	// db, and only then detach the control client.
@@ -333,28 +381,37 @@ func cmdMirror(args []string, stdout, stderr io.Writer) int {
 	return code
 }
 
+// mirrorDeps is what runMirror needs, grouped so the signature stays short.
+type mirrorDeps struct {
+	client  *control.Client
+	store   *record.Store
+	boards  *board.Store
+	session string
+	addr    string
+	noOpen  bool
+}
+
 // runMirror assembles mirror + server and serves until interrupt or tmux
 // death; split from cmdMirror to keep both inside the 60-line budget.
-func runMirror(
-	client *control.Client, store *record.Store, session, addr string,
-	noOpen bool, stdout, stderr io.Writer,
-) int {
-	assert.Always(client != nil, "runMirror requires a client")
-	assert.Always(store != nil, "runMirror requires a store")
+func runMirror(deps mirrorDeps, stdout, stderr io.Writer) int {
+	assert.Always(deps.client != nil, "runMirror requires a client")
+	assert.Always(deps.store != nil, "runMirror requires a store")
 
-	mir := mirror.New(client, store, session)
+	mir := mirror.New(deps.client, deps.store, deps.session)
 	mir.Start()
 	defer mir.Stop() // before store.Close in cmdMirror: rule 5 ordering
 
-	srv := server.New(mir, store, ui.Dist())
-	if err := srv.Listen(addr); err != nil {
+	srv := server.New(server.Deps{
+		Panes: mir, Ghosts: deps.store, Search: deps.store, Board: deps.boards, UI: ui.Dist(),
+	})
+	if err := srv.Listen(deps.addr); err != nil {
 		_, _ = fmt.Fprintf(stderr, "tarp: %v\n", err)
 		return 1
 	}
 	url := "http://" + srv.Addr()
-	_, _ = fmt.Fprintf(stdout, "tarp: mirroring session %q, recording to casts\n", session)
+	_, _ = fmt.Fprintf(stdout, "tarp: mirroring session %q, recording to casts\n", deps.session)
 	_, _ = fmt.Fprintf(stdout, "tarp: board at %s (Ctrl-C to stop)\n", url)
-	if !noOpen {
+	if !deps.noOpen {
 		openBrowser(url, stderr)
 	}
 
@@ -364,7 +421,7 @@ func runMirror(
 	defer stop()
 	go func() {
 		select {
-		case <-client.Done(): // tmux went away; the mirror has nothing to show
+		case <-deps.client.Done(): // tmux went away; the mirror has nothing to show
 			stop()
 		case <-ctx.Done():
 		}

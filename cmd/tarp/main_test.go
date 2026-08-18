@@ -55,7 +55,7 @@ func TestDataDirPrecedence(t *testing.T) {
 	}
 }
 
-func TestRunHelpAndStubs(t *testing.T) {
+func TestRunHelp(t *testing.T) {
 	t.Parallel()
 	var out, errOut strings.Builder
 	if code := run([]string{"help"}, &out, &errOut); code != 0 {
@@ -64,12 +64,57 @@ func TestRunHelpAndStubs(t *testing.T) {
 	if !strings.Contains(out.String(), "Terminal Archive & Replay Pad") {
 		t.Errorf("help output missing banner: %q", out.String())
 	}
-
-	var out2, errOut2 strings.Builder
-	if code := run([]string{"grep", "ECONNRESET"}, &out2, &errOut2); code != 1 {
-		t.Errorf("run(grep) = %d, want 1 while unimplemented", code)
+	// Every subcommand the dispatcher accepts must be documented.
+	for _, cmd := range []string{"ls", "grep", "replay", "exhume", "bake", "gc", "doctor", "echo-test"} {
+		if !strings.Contains(out.String(), "tarp "+cmd) {
+			t.Errorf("usage text does not document %q", cmd)
+		}
 	}
-	if !strings.Contains(errOut2.String(), "not implemented") {
-		t.Errorf("stub stderr missing notice: %q", errOut2.String())
+}
+
+func TestSubcommandUsageErrors(t *testing.T) {
+	// A temp data dir keeps these from touching the real catalog; the usage
+	// checks below fail before any of them opens it anyway.
+	t.Setenv("TARP_DATA_DIR", t.TempDir())
+	cases := []struct {
+		args []string
+		want int
+	}{
+		{[]string{"grep"}, exitUsage},                     // no query
+		{[]string{"replay"}, exitUsage},                   // no pane
+		{[]string{"replay", "a", "b"}, exitUsage},         // too many panes
+		{[]string{"replay", "--speed=0", "x"}, exitUsage}, // nonsense speed
+		{[]string{"exhume"}, exitUsage},                   // no ghost
+		{[]string{"bake"}, exitUsage},                     // no ghost
+		{[]string{"gc"}, exitUsage},                       // --keep is required
+		{[]string{"gc", "--keep=1s"}, exitUsage},          // too short to be meant
+		{[]string{"ls", "--nope"}, exitUsage},             // unknown flag
+	}
+	for _, c := range cases {
+		var out, errOut strings.Builder
+		if code := run(c.args, &out, &errOut); code != c.want {
+			t.Errorf("run(%v) = %d, want %d (stderr %q)", c.args, code, c.want, errOut.String())
+		}
+	}
+}
+
+func TestLsAndGrepOnEmptyCatalog(t *testing.T) {
+	t.Setenv("TARP_DATA_DIR", t.TempDir())
+
+	var out, errOut strings.Builder
+	if code := run([]string{"ls"}, &out, &errOut); code != 0 {
+		t.Errorf("run(ls) on an empty catalog = %d, want 0 (stderr %q)", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "no panes recorded yet") {
+		t.Errorf("ls output = %q, want the empty-catalog notice", out.String())
+	}
+
+	var grepOut, grepErr strings.Builder
+	// grep follows the grep convention: no matches is a non-zero exit.
+	if code := run([]string{"grep", "nothing-here"}, &grepOut, &grepErr); code != 1 {
+		t.Errorf("run(grep) with no matches = %d, want 1", code)
+	}
+	if !strings.Contains(grepOut.String(), "no matches") {
+		t.Errorf("grep output = %q, want the no-matches notice", grepOut.String())
 	}
 }

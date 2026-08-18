@@ -1,0 +1,67 @@
+# tarp release build (design §2: one artifact, `brew`/`go install`).
+# Ref: https://goreleaser.com/customization/
+version: 2
+
+before:
+  hooks:
+    # The UI is a build-time input, not a runtime service: Vite builds it and
+    # go:embed bakes dist/ into the binary (design §4.6).
+    - go mod tidy
+    - npm ci --prefix ui
+    - npm run build --prefix ui
+
+builds:
+  - id: tarp
+    main: ./cmd/tarp
+    binary: tarp
+    # CGO off is the release invariant: modernc.org/sqlite is pure Go, so
+    # cross-compiling is a plain GOOS/GOARCH matter (design §2).
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+      # The `ui` tag selects the embedded frontend over the stub page.
+      - -tags=ui
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}}
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+
+archives:
+  - formats: [tar.gz]
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    files:
+      - LICENSE*
+      - README*
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+# Homebrew tap. Requires a tap repository and a token with access to it; the
+# release job skips this when the token is absent.
+# Ref: https://goreleaser.com/customization/homebrew_casks/
+brews:
+  - name: tarp
+    repository:
+      owner: aaronmyatt
+      name: homebrew-tarp
+    homepage: https://github.com/aaronmyatt/tarp
+    description: Throw a tarp over your tmux — every pane on an Excalidraw canvas, everything recorded
+    license: MIT
+    # tmux is the source of process truth; tarp is only ever a mirror.
+    dependencies:
+      - name: tmux
+    test: |
+      system "#{bin}/tarp", "--help"
