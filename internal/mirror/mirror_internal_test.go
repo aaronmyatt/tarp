@@ -90,6 +90,26 @@ func (r *fakeRecorder) Checkpoint(uuid string, _ time.Time, ansi []byte) error {
 	return nil
 }
 
+// Adopt/Resume: the fake never adopts, so unit tests exercise fresh births.
+// Adoption itself is covered by the record slice and the integration test.
+func (r *fakeRecorder) Adopt(_, _ string, _ int) (record.PaneRecord, bool) {
+	return record.PaneRecord{}, false
+}
+
+func (r *fakeRecorder) Resume(pane record.PaneRecord) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ops = append(r.ops, recorderOp{kind: "resumed", uuid: pane.UUID})
+	return nil
+}
+
+func (r *fakeRecorder) CloseAbsent(_ string, liveUUIDs []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ops = append(r.ops, recorderOp{kind: "reconciled", data: []byte(strings.Join(liveUUIDs, ","))})
+	return nil
+}
+
 func (r *fakeRecorder) PaneUpdated(uuid, command, _ string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

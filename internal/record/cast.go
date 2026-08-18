@@ -51,16 +51,25 @@ type castChunk struct {
 type castWriter struct {
 	queue chan castChunk
 	done  chan struct{}
+	// text feeds the search indexer. Stripping and chunking happen here
+	// rather than on the mirror hub so the hub stays free to drain control
+	// events (design §3 lists the indexer as its own fan-out).
+	text chan<- textChunk
 	// err is set (in the goroutine, read after done) on the first IO
 	// failure; later chunks are consumed-and-dropped so senders never wedge.
-	err  error
-	path string
+	err    error
+	path   string
+	chunks textChunker
 }
 
 // newCastWriter creates path exclusively, writes the header, and starts the
-// writer goroutine. start anchors the elapsed-seconds timestamps.
-func newCastWriter(path string, width, height int, start time.Time) (*castWriter, error) {
+// writer goroutine. start anchors the elapsed-seconds timestamps; text
+// receives searchable chunks (nil disables indexing).
+func newCastWriter(
+	path, paneUUID string, width, height int, start time.Time, text chan<- textChunk,
+) (*castWriter, error) {
 	assert.Always(path != "", "cast path must be non-empty")
+	assert.Always(paneUUID != "", "cast writer requires a pane uuid")
 	assert.Always(width > 0 && height > 0, "cast header needs a real pane size")
 
 	// O_EXCL: a UUID collision or double-registration must fail loudly, not
@@ -79,7 +88,40 @@ func newCastWriter(path string, width, height int, start time.Time) (*castWriter
 		_ = f.Close()
 		return nil, fmt.Errorf("record: write header: %w", err)
 	}
-	w := &castWriter{queue: make(chan castChunk, castQueueChunks), done: make(chan struct{}), path: path}
+	w := &castWriter{
+		queue:  make(chan castChunk, castQueueChunks),
+		done:   make(chan struct{}),
+		text:   text,
+		chunks: textChunker{paneUUID: paneUUID},
+		path:   path,
+	}
+	go w.run(f, start)
+	return w, nil
+}
+
+// resumeCastWriter reopens an existing cast for appending: no header (the
+// file already has one) and no O_EXCL (the file must already exist). start is
+// the pane's ORIGINAL birth, so new events continue the same elapsed-seconds
+// timeline rather than restarting it.
+func resumeCastWriter(path, paneUUID string, start time.Time, text chan<- textChunk) (*castWriter, error) {
+	assert.Always(path != "", "cast path must be non-empty")
+	assert.Always(paneUUID != "", "cast writer requires a pane uuid")
+	assert.Always(!start.IsZero(), "resumed cast needs its original start time")
+
+	// O_APPEND without O_CREATE: resuming a cast that vanished (gc, or a hand
+	// with rm) must fail rather than silently start a headerless file.
+	//nolint:gosec // G304: path is <data-dir>/casts/<our-uuid>.cast, never user input
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, castFilePerm)
+	if err != nil {
+		return nil, fmt.Errorf("record: resume cast: %w", err)
+	}
+	w := &castWriter{
+		queue:  make(chan castChunk, castQueueChunks),
+		done:   make(chan struct{}),
+		text:   text,
+		chunks: textChunker{paneUUID: paneUUID},
+		path:   path,
+	}
 	go w.run(f, start)
 	return w, nil
 }
@@ -173,7 +215,24 @@ func (w *castWriter) writeChunk(
 		w.setErr(err)
 		return tail, unflushed
 	}
+	if chunk, ready := w.chunks.add(elapsed, data); ready {
+		w.emitText(chunk)
+	}
 	return tail, unflushed + len(line) + 1
+}
+
+// emitText hands a chunk to the indexer without ever blocking: the search
+// index is derived data, rebuildable from the casts, so under an extreme
+// flood it is the index that degrades — never the recording.
+func (w *castWriter) emitText(chunk textChunk) {
+	assert.Always(chunk.text != "", "emitted chunk must carry text")
+	if w.text == nil {
+		return
+	}
+	select {
+	case w.text <- chunk:
+	default:
+	}
 }
 
 // finalize makes the cast durable: flush any carried tail as-is (a rune cut
@@ -182,6 +241,9 @@ func (w *castWriter) finalize(bw *bufio.Writer, f *os.File, start time.Time, tai
 	assert.Always(bw != nil && f != nil, "finalize requires writer and file")
 	if w.err == nil && len(tail) > 0 {
 		w.writeChunk(bw, start, nil, castChunk{t: time.Now(), data: tail}, 0)
+	}
+	if chunk, ready := w.chunks.flush(); ready {
+		w.emitText(chunk)
 	}
 	if w.err == nil {
 		w.setErr(bw.Flush())

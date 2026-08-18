@@ -58,6 +58,15 @@ type Recorder interface {
 	// PaneUpdated refreshes mutable metadata (command, cwd) so a ghost
 	// records what its pane was last doing.
 	PaneUpdated(uuid, command, cwd string) error
+	// Adopt/Resume re-attach to a pane this data dir already knows: a daemon
+	// restart must not fragment one pane into a new lifetime (and a duplicate
+	// board shape) per run.
+	Adopt(session, tmuxID string, pid int) (record.PaneRecord, bool)
+	Resume(pane record.PaneRecord) error
+	// CloseAbsent buries catalog rows left open by an earlier daemon run for
+	// panes that no longer exist, so tarp cannot accumulate phantom live
+	// panes across restarts.
+	CloseAbsent(session string, liveUUIDs []string) error
 }
 
 // PaneMeta is the registry's public view of one live pane. (Field order is
@@ -134,6 +143,13 @@ func (m *Mirror) Stop() {
 
 // Done closes when the hub has exited (Stop, or tmux went away).
 func (m *Mirror) Done() <-chan struct{} { return m.done }
+
+// Session is the tmux session being mirrored. It never changes for the life
+// of the mirror, so no hub round trip is needed.
+func (m *Mirror) Session() string {
+	assert.Always(m.session != "", "mirror always knows its session")
+	return m.session
+}
 
 // Panes snapshots the registry.
 func (m *Mirror) Panes(ctx context.Context) ([]PaneMeta, error) {

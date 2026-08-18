@@ -52,6 +52,9 @@ type hubState struct {
 	pendingBytes int
 	scanInFlight bool
 	scanDirty    bool
+	// catalogReconciled: the one-shot sweep of rows left open by an earlier
+	// daemon run has already happened.
+	catalogReconciled bool
 }
 
 // run is the hub: a process-lifetime loop (Power of Ten rule 2 exception)
@@ -161,6 +164,7 @@ func (m *Mirror) handleScan(st *hubState, res scanResult) {
 	st.scanInFlight = false
 	if res.err == nil {
 		m.reconcile(st, res.panes)
+		m.reconcileCatalog(st)
 	}
 	if st.scanDirty {
 		st.scanDirty = false
@@ -209,11 +213,33 @@ func (m *Mirror) refresh(p *pane, sp scannedPane) {
 	_ = m.recorder.PaneUpdated(p.meta.UUID, sp.command, sp.cwd)
 }
 
+// reconcileCatalog runs once, after the first scan has established what is
+// actually alive: every row this session left open in an earlier daemon run
+// belongs to a pane that has since died unwatched. Doing it here rather than
+// at startup is deliberate — only a completed scan knows the live set.
+func (m *Mirror) reconcileCatalog(st *hubState) {
+	assert.Always(st != nil, "catalog reconciliation requires hub state")
+	if st.catalogReconciled {
+		return
+	}
+	st.catalogReconciled = true
+	live := make([]string, 0, len(st.panes))
+	for _, p := range st.panes { // bounded by maxPanes
+		live = append(live, p.meta.UUID)
+	}
+	// A tidy catalog is worth an attempt, never a crash: the recordings
+	// themselves are unaffected either way.
+	_ = m.recorder.CloseAbsent(m.session, live)
+}
+
 // birth registers a pane: recorder row + cast first, then the gap-free seed
 // dance — subscribe (we already are, hub sees all events), buffer, capture.
+// A pane the catalog already knows (a daemon restart, not a new pane) is
+// ADOPTED: same uuid, same cast, so its board shape and history continue.
 func (m *Mirror) birth(st *hubState, sp scannedPane) {
 	assert.Alwaysf(len(st.panes) < maxPanes, "registry full at %d panes", len(st.panes))
 	now := time.Now()
+	adopted, resumed := m.recorder.Adopt(m.session, sp.tmuxID, sp.pid)
 	p := &pane{
 		meta: PaneMeta{
 			UUID: uuid.NewString(), TmuxID: sp.tmuxID, Session: m.session,
@@ -225,20 +251,41 @@ func (m *Mirror) birth(st *hubState, sp scannedPane) {
 		seedBuf:        st.pending[sp.tmuxID], // output that beat the scan; also in the capture
 		lastCheckpoint: now,                   // "since birth", so the periodic clock starts sane
 	}
+	if resumed {
+		p.meta.UUID = adopted.UUID
+		p.meta.FirstSeen = adopted.Born
+	}
 	for _, c := range p.seedBuf { // bounded by maxSeedBufBytes stash cap
 		p.seedBufBytes += len(c.data)
 		st.pendingBytes -= len(c.data)
 	}
 	delete(st.pending, sp.tmuxID)
-	// Recording is not optional (design §4.3). A pane we cannot record is a
-	// broken invariant, and tarp dies loudly rather than mirror-without-memory.
-	err := m.recorder.PaneBorn(record.PaneRecord{
-		UUID: p.meta.UUID, TmuxID: sp.tmuxID, Session: m.session, Command: sp.command,
-		CWD: sp.cwd, Width: sp.width, Height: sp.height, Born: now,
-	})
-	assert.Alwaysf(err == nil, "recorder refused pane %s: %v", sp.tmuxID, err)
+	m.registerPane(p, sp, resumed, adopted, now)
 	st.panes[sp.tmuxID] = p
 	m.startSeedCapture(sp.tmuxID, p.meta.UUID)
+}
+
+// registerPane opens the pane's recording, resuming an existing cast when the
+// pane was adopted. Recording is not optional (design §4.3): a pane tarp
+// cannot record is a broken invariant, and tarp dies loudly rather than
+// mirror without memory. The one tolerated failure is a resume whose cast has
+// been gc'd out from under it — then the pane starts a fresh lifetime.
+func (m *Mirror) registerPane(
+	p *pane, sp scannedPane, resumed bool, adopted record.PaneRecord, now time.Time,
+) {
+	assert.Always(p != nil, "registerPane requires a pane")
+	if resumed {
+		if err := m.recorder.Resume(adopted); err == nil {
+			return
+		}
+		p.meta.UUID = uuid.NewString() // the old cast is gone; this is a new life
+		p.meta.FirstSeen = now
+	}
+	err := m.recorder.PaneBorn(record.PaneRecord{
+		UUID: p.meta.UUID, TmuxID: sp.tmuxID, Session: m.session, Command: sp.command,
+		CWD: sp.cwd, Width: sp.width, Height: sp.height, Born: p.meta.FirstSeen, PID: sp.pid,
+	})
+	assert.Alwaysf(err == nil, "recorder refused pane %s: %v", sp.tmuxID, err)
 }
 
 // bury finalizes a dead pane. If its seed capture is still in flight the
