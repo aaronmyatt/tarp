@@ -1,10 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/aaronmyatt/tarp/internal/board"
 	"github.com/aaronmyatt/tarp/internal/mirror"
 	"github.com/aaronmyatt/tarp/internal/record"
 )
@@ -60,6 +66,8 @@ func (f *fakeSource) Capture(_ context.Context, _ string) ([]byte, error) {
 	return f.seed, nil
 }
 
+func (f *fakeSource) Session() string { return "testsess" }
+
 // fakeGhosts scripts the catalog side.
 type fakeGhosts struct {
 	ghosts   []record.GhostInfo
@@ -91,8 +99,91 @@ func newFakeGhosts() *fakeGhosts {
 	}
 }
 
-func testServer() *Server {
-	return New(newFakeSource(), newFakeGhosts(), testUIFS())
+// fakeSearch scripts the search/lookup half of the catalog.
+type fakeSearch struct {
+	castPath string
+	hits     []record.SearchHit
+	lookupOK bool
+}
+
+func (f *fakeSearch) Search(_ context.Context, query string, limit int) ([]record.SearchHit, error) {
+	if query == "boom" {
+		return nil, errors.New("scripted failure")
+	}
+	if limit < len(f.hits) {
+		return f.hits[:limit], nil
+	}
+	return append([]record.SearchHit(nil), f.hits...), nil
+}
+
+func (f *fakeSearch) Lookup(_ context.Context, prefix string) (record.PaneDetail, error) {
+	if !f.lookupOK || prefix != testGhostUUID {
+		return record.PaneDetail{}, record.ErrNoPane
+	}
+	return record.PaneDetail{UUID: prefix, TmuxID: "%7", CastPath: "casts/x.cast"}, nil
+}
+
+func (f *fakeSearch) CastPath(_ record.PaneDetail) string { return f.castPath }
+
+func newFakeSearch(t *testing.T) *fakeSearch {
+	t.Helper()
+	castPath := filepath.Join(t.TempDir(), "x.cast")
+	body := "{\"version\":2,\"width\":80,\"height\":24}\n[0.5,\"o\",\"replayed\"]\n"
+	if err := os.WriteFile(castPath, []byte(body), 0o600); err != nil {
+		t.Fatalf("write cast: %v", err)
+	}
+	return &fakeSearch{
+		hits: []record.SearchHit{{
+			PaneUUID: testGhostUUID, TmuxID: "%7", Session: "t", Command: "vim",
+			Snippet: "dial tcp: ECONNRESET", TStart: 1.5, TEnd: 2, WallMS: 1700, Alive: false,
+		}},
+		castPath: castPath,
+		lookupOK: true,
+	}
+}
+
+// fakeBoard is an in-memory board store.
+type fakeBoard struct {
+	scenes map[string][]byte
+	mu     sync.Mutex
+}
+
+func newFakeBoard() *fakeBoard {
+	return &fakeBoard{scenes: map[string][]byte{}}
+}
+
+func (f *fakeBoard) Load(session string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if session == "bad/name" {
+		return nil, board.ErrBadSession
+	}
+	scene, ok := f.scenes[session]
+	if !ok {
+		return nil, board.ErrNoBoard
+	}
+	return scene, nil
+}
+
+func (f *fakeBoard) Save(session string, scene []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if session == "bad/name" {
+		return board.ErrBadSession
+	}
+	if !bytes.Contains(scene, []byte(`"elements"`)) {
+		return board.ErrBadScene
+	}
+	f.scenes[session] = append([]byte(nil), scene...)
+	return nil
+}
+
+func testServer(t *testing.T) *Server {
+	t.Helper()
+	return New(Deps{
+		Panes: newFakeSource(), Ghosts: newFakeGhosts(), Search: newFakeSearch(t),
+		Board: newFakeBoard(), UI: testUIFS(),
+	})
 }
 
 func testUIFS() fstest.MapFS {
@@ -143,7 +234,7 @@ func TestValidPanePathID(t *testing.T) {
 
 func TestPanesEndpoint(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(testServer().Handler())
+	ts := httptest.NewServer(testServer(t).Handler())
 	defer ts.Close()
 
 	resp := testGet(t, ts.URL+"/api/panes")
@@ -162,7 +253,7 @@ func TestPanesEndpoint(t *testing.T) {
 
 func TestStaticUIServed(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(testServer().Handler())
+	ts := httptest.NewServer(testServer(t).Handler())
 	defer ts.Close()
 	resp := testGet(t, ts.URL+"/")
 	defer resp.Body.Close() //nolint:errcheck // test teardown
@@ -173,7 +264,7 @@ func TestStaticUIServed(t *testing.T) {
 
 func TestGhostsEndpoint(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(testServer().Handler())
+	ts := httptest.NewServer(testServer(t).Handler())
 	defer ts.Close()
 
 	resp := testGet(t, ts.URL+"/api/ghosts")
@@ -192,7 +283,7 @@ func TestGhostsEndpoint(t *testing.T) {
 
 func TestGhostSnapshotEndpoint(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(testServer().Handler())
+	ts := httptest.NewServer(testServer(t).Handler())
 	defer ts.Close()
 
 	resp := testGet(t, ts.URL+"/api/ghost/"+testGhostUUID+"/snapshot")
@@ -236,10 +327,215 @@ func TestValidUUID(t *testing.T) {
 	}
 }
 
+func TestSessionEndpoint(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(testServer(t).Handler())
+	defer ts.Close()
+	resp := testGet(t, ts.URL+"/api/session")
+	defer resp.Body.Close() //nolint:errcheck // test teardown
+	var body struct {
+		Session string `json:"session"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Session != "testsess" {
+		t.Errorf("session = %q, want testsess", body.Session)
+	}
+}
+
+func TestPlainTextEndpoints(t *testing.T) {
+	t.Parallel()
+	source := newFakeSource()
+	// A screen as tmux really sends it: escape sequences around the text.
+	source.seed = []byte("\x1b[1m\x1b[31mERROR\x1b[0m dial tcp\r\nsecond line\r\n")
+	ghosts := newFakeGhosts()
+	ghosts.snapshot = []byte("\x1b[32mghost screen\x1b[0m\r\nlast words\r\n")
+	ts := httptest.NewServer(New(Deps{
+		Panes: source, Ghosts: ghosts, Search: newFakeSearch(t),
+		Board: newFakeBoard(), UI: testUIFS(),
+	}).Handler())
+	defer ts.Close()
+
+	// The export path needs readable text, not terminal bytes.
+	live := testGet(t, ts.URL+"/api/pane/0/text")
+	defer live.Body.Close() //nolint:errcheck // test teardown
+	body, err := io.ReadAll(live.Body)
+	if err != nil {
+		t.Fatalf("read pane text: %v", err)
+	}
+	if !strings.Contains(string(body), "ERROR dial tcp") || !strings.Contains(string(body), "second line") {
+		t.Errorf("pane text = %q, want the stripped screen", body)
+	}
+	if bytes.Contains(body, []byte{0x1b}) {
+		t.Errorf("pane text = %q still contains escape sequences", body)
+	}
+
+	ghost := testGet(t, ts.URL+"/api/ghost/"+testGhostUUID+"/text")
+	defer ghost.Body.Close() //nolint:errcheck // test teardown
+	ghostBody, err := io.ReadAll(ghost.Body)
+	if err != nil {
+		t.Fatalf("read ghost text: %v", err)
+	}
+	if !strings.Contains(string(ghostBody), "ghost screen") || bytes.Contains(ghostBody, []byte{0x1b}) {
+		t.Errorf("ghost text = %q, want the stripped snapshot", ghostBody)
+	}
+
+	// Same validation as the other pane-addressed routes.
+	for path, want := range map[string]int{
+		"/api/pane/abc/text":                                   http.StatusBadRequest,
+		"/api/ghost/not-a-uuid/text":                           http.StatusBadRequest,
+		"/api/ghost/00000000-0000-4000-8000-000000000000/text": http.StatusNotFound,
+	} {
+		resp := testGet(t, ts.URL+path)
+		if resp.StatusCode != want {
+			t.Errorf("GET %s = %d, want %d", path, resp.StatusCode, want)
+		}
+		_ = resp.Body.Close()
+	}
+}
+
+func TestSearchEndpoint(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(testServer(t).Handler())
+	defer ts.Close()
+
+	resp := testGet(t, ts.URL+"/api/search?q=ECONNRESET")
+	defer resp.Body.Close() //nolint:errcheck // test teardown
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var hits []SearchHit
+	if err := json.NewDecoder(resp.Body).Decode(&hits); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(hits) != 1 || hits[0].UUID != testGhostUUID || hits[0].TStart != 1.5 {
+		t.Errorf("hits = %+v, want the scripted match with its cast offset", hits)
+	}
+
+	// A query is required; limits are validated; backend failures surface.
+	for path, want := range map[string]int{
+		"/api/search":                    http.StatusBadRequest,
+		"/api/search?q=x&limit=0":        http.StatusBadRequest,
+		"/api/search?q=x&limit=99999":    http.StatusBadRequest,
+		"/api/search?q=x&limit=notanint": http.StatusBadRequest,
+		"/api/search?q=boom":             http.StatusInternalServerError,
+	} {
+		bad := testGet(t, ts.URL+path)
+		if bad.StatusCode != want {
+			t.Errorf("GET %s = %d, want %d", path, bad.StatusCode, want)
+		}
+		_ = bad.Body.Close()
+	}
+}
+
+func TestCastEndpoint(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(testServer(t).Handler())
+	defer ts.Close()
+
+	resp := testGet(t, ts.URL+"/api/cast/"+testGhostUUID)
+	defer resp.Body.Close() //nolint:errcheck // test teardown
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read cast: %v", err)
+	}
+	if !bytes.Contains(body, []byte(`"version":2`)) || !bytes.Contains(body, []byte("replayed")) {
+		t.Errorf("cast body = %q, want the asciicast header and events", body)
+	}
+
+	missing := testGet(t, ts.URL+"/api/cast/00000000-0000-4000-8000-000000000000")
+	defer missing.Body.Close() //nolint:errcheck // test teardown
+	if missing.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown pane status = %d, want 404", missing.StatusCode)
+	}
+	bad := testGet(t, ts.URL+"/api/cast/not-a-uuid")
+	defer bad.Body.Close() //nolint:errcheck // test teardown
+	if bad.StatusCode != http.StatusBadRequest {
+		t.Errorf("bad uuid status = %d, want 400", bad.StatusCode)
+	}
+}
+
+func TestCastGoneAfterGC(t *testing.T) {
+	t.Parallel()
+	search := newFakeSearch(t)
+	if err := os.Remove(search.castPath); err != nil { // as `tarp gc` would
+		t.Fatalf("remove cast: %v", err)
+	}
+	srv := New(Deps{
+		Panes: newFakeSource(), Ghosts: newFakeGhosts(), Search: search,
+		Board: newFakeBoard(), UI: testUIFS(),
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	resp := testGet(t, ts.URL+"/api/cast/"+testGhostUUID)
+	defer resp.Body.Close() //nolint:errcheck // test teardown
+	// A compacted cast is a normal state, distinguishable from "never existed".
+	if resp.StatusCode != http.StatusGone {
+		t.Errorf("gc'd cast status = %d, want 410", resp.StatusCode)
+	}
+}
+
+func TestBoardRoundTrip(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(testServer(t).Handler())
+	defer ts.Close()
+
+	// No board yet.
+	empty := testGet(t, ts.URL+"/api/board/main")
+	if empty.StatusCode != http.StatusNotFound {
+		t.Errorf("GET board before save = %d, want 404", empty.StatusCode)
+	}
+	_ = empty.Body.Close()
+
+	scene := `{"type":"excalidraw","elements":[{"id":"a"}]}`
+	if code := testPut(t, ts.URL+"/api/board/main", scene); code != http.StatusNoContent {
+		t.Fatalf("PUT board = %d, want 204", code)
+	}
+	saved := testGet(t, ts.URL+"/api/board/main")
+	defer saved.Body.Close() //nolint:errcheck // test teardown
+	body, err := io.ReadAll(saved.Body)
+	if err != nil {
+		t.Fatalf("read board: %v", err)
+	}
+	if string(body) != scene {
+		t.Errorf("board round trip = %q, want %q", body, scene)
+	}
+
+	// Garbage scenes and unusable session names are rejected, not stored.
+	if code := testPut(t, ts.URL+"/api/board/main", `{"nope":true}`); code != http.StatusBadRequest {
+		t.Errorf("PUT non-scene = %d, want 400", code)
+	}
+	if code := testPut(t, ts.URL+"/api/board/bad%2Fname", scene); code != http.StatusBadRequest {
+		t.Errorf("PUT bad session = %d, want 400", code)
+	}
+}
+
+// testPut PUTs a body and returns the status code.
+func testPut(t *testing.T, url, body string) int {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT %s: %v", url, err)
+	}
+	defer resp.Body.Close() //nolint:errcheck // test teardown
+	return resp.StatusCode
+}
+
 func TestPaneWSRoundTrip(t *testing.T) {
 	t.Parallel()
 	source := newFakeSource()
-	ts := httptest.NewServer(New(source, newFakeGhosts(), testUIFS()).Handler())
+	ts := httptest.NewServer(New(Deps{
+		Panes: source, Ghosts: newFakeGhosts(), Search: newFakeSearch(t),
+		Board: newFakeBoard(), UI: testUIFS(),
+	}).Handler())
 	defer ts.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -296,7 +592,7 @@ func TestPaneWSRoundTrip(t *testing.T) {
 
 func TestPaneWSRejectsBadID(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(testServer().Handler())
+	ts := httptest.NewServer(testServer(t).Handler())
 	defer ts.Close()
 	resp := testGet(t, ts.URL+"/ws/pane/abc")
 	defer resp.Body.Close() //nolint:errcheck // test teardown
@@ -307,7 +603,7 @@ func TestPaneWSRejectsBadID(t *testing.T) {
 
 func TestPaneWSUnknownPaneCloses(t *testing.T) {
 	t.Parallel()
-	ts := httptest.NewServer(testServer().Handler())
+	ts := httptest.NewServer(testServer(t).Handler())
 	defer ts.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

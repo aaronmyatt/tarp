@@ -42,6 +42,9 @@ type Source interface {
 	Unsubscribe(sub *mirror.Subscription)
 	SendKeys(ctx context.Context, paneID string, data []byte) error
 	Capture(ctx context.Context, paneID string) ([]byte, error)
+	// Session names the mirrored tmux session, which is also the board's
+	// identity on disk (design §4.5: one board per session).
+	Session() string
 }
 
 // GhostSource is the catalog-shaped dependency for dead panes (design §5).
@@ -72,28 +75,50 @@ type PaneInfo struct {
 	Height  int    `json:"height"`
 }
 
+// Deps are the slices the daemon serves from: the live mirror, plus the
+// catalog and board stores. Grouped in a struct so adding a capability does
+// not churn every call site.
+type Deps struct {
+	Panes  Source
+	Ghosts GhostSource
+	Search SearchSource
+	Board  BoardSource
+	UI     fs.FS
+}
+
 // Server is the HTTP+WS daemon face of one mirrored session (design §4.4).
 type Server struct {
 	source   Source
 	ghosts   GhostSource
+	search   SearchSource
+	board    BoardSource
 	listener net.Listener
 	handler  http.Handler
 }
 
-// New builds the server over a running mirror and the recording catalog.
-func New(source Source, ghosts GhostSource, uiFS fs.FS) *Server {
-	assert.Always(source != nil, "server requires a pane source")
-	assert.Always(ghosts != nil, "server requires a ghost source")
-	assert.Always(uiFS != nil, "server requires a UI filesystem")
+// New builds the server over a running mirror and the on-disk stores.
+func New(deps Deps) *Server {
+	assert.Always(deps.Panes != nil, "server requires a pane source")
+	assert.Always(deps.Ghosts != nil, "server requires a ghost source")
+	assert.Always(deps.Search != nil, "server requires a search source")
+	assert.Always(deps.Board != nil, "server requires a board source")
+	assert.Always(deps.UI != nil, "server requires a UI filesystem")
 
-	s := &Server{source: source, ghosts: ghosts}
+	s := &Server{source: deps.Panes, ghosts: deps.Ghosts, search: deps.Search, board: deps.Board}
 	// Method-qualified patterns: https://pkg.go.dev/net/http#ServeMux
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/session", s.handleSession)
 	mux.HandleFunc("GET /api/panes", s.handlePanes)
 	mux.HandleFunc("GET /api/ghosts", s.handleGhosts)
 	mux.HandleFunc("GET /api/ghost/{uuid}/snapshot", s.handleGhostSnapshot)
+	mux.HandleFunc("GET /api/ghost/{uuid}/text", s.handleGhostText)
+	mux.HandleFunc("GET /api/pane/{id}/text", s.handlePaneText)
+	mux.HandleFunc("GET /api/search", s.handleSearch)
+	mux.HandleFunc("GET /api/cast/{uuid}", s.handleCast)
+	mux.HandleFunc("GET /api/board/{session}", s.handleBoardGet)
+	mux.HandleFunc("PUT /api/board/{session}", s.handleBoardPut)
 	mux.HandleFunc("GET /ws/pane/{id}", s.handlePaneWS)
-	mux.Handle("GET /", http.FileServerFS(uiFS))
+	mux.Handle("GET /", http.FileServerFS(deps.UI))
 	s.handler = mux
 	return s
 }
@@ -147,6 +172,18 @@ func (s *Server) Serve(ctx context.Context) error {
 func (s *Server) Handler() http.Handler {
 	assert.Always(s.handler != nil, "handler must be built by New")
 	return s.handler
+}
+
+// handleSession tells the UI which session it is looking at, which is also
+// the board it should load and autosave.
+func (s *Server) handleSession(w http.ResponseWriter, _ *http.Request) {
+	assert.Always(s.source != nil, "handleSession requires a source")
+	session := s.source.Session()
+	assert.Always(session != "", "the mirrored session always has a name")
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(map[string]string{"session": session}); err != nil {
+		return // client went away mid-write
+	}
 }
 
 // handlePanes lists the mirrored session's live panes from the registry —

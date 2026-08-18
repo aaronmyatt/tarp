@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/aaronmyatt/tarp/internal/board"
 	"github.com/aaronmyatt/tarp/internal/control"
 	"github.com/aaronmyatt/tarp/internal/mirror"
 	"github.com/aaronmyatt/tarp/internal/record"
@@ -44,7 +45,13 @@ func startStack(t *testing.T, name string) *stack {
 	}
 	mir := mirror.New(client, store, name)
 	mir.Start()
-	srv := server.New(mir, store, os.DirFS(t.TempDir()))
+	boards, err := board.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("board.Open: %v", err)
+	}
+	srv := server.New(server.Deps{
+		Panes: mir, Ghosts: store, Search: store, Board: boards, UI: os.DirFS(t.TempDir()),
+	})
 	if err := srv.Listen("127.0.0.1:0"); err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
