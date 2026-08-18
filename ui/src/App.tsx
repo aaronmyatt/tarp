@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Excalidraw, convertToExcalidrawElements } from '@excalidraw/excalidraw'
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types'
 import type { ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types'
+import { ClosePrompt } from './ClosePrompt'
 import { GhostPane } from './GhostPane'
 import { LivePane } from './LivePane'
 import { exportBoardPng } from './exportPng'
@@ -14,11 +15,12 @@ import {
   fetchPanes,
   fetchSession,
   isTarpLink,
+  killPane,
   loadBoard,
   saveBoard,
   tarpLink,
 } from './tarp'
-import type { PaneInfo } from './tarp'
+import type { PaneInfo, TarpBinding } from './tarp'
 
 // How often the board asks the daemon for newly appeared (and vanished)
 // panes. A push channel can come later; polling is honest and cheap.
@@ -73,6 +75,7 @@ function buildElements(pane: PaneInfo, index: number): ExcalidrawElement[] {
 function reconcile(
   scene: readonly ExcalidrawElement[],
   panes: readonly PaneInfo[],
+  dismissed: ReadonlySet<string>,
 ): { next: ExcalidrawElement[]; changed: boolean } {
   const liveUUIDs = new Set(panes.map((p) => p.uuid))
   const known = new Set<string>()
@@ -91,10 +94,16 @@ function reconcile(
     }
   })
 
-  const fresh = panes.filter((p) => !known.has(p.uuid))
+  // A pane the human deleted stays off the board. Without this it would pop
+  // straight back on the next poll — and for a pane being killed, it would
+  // reappear during the second or two tmux takes to actually close it.
+  const fresh = panes.filter((p) => !known.has(p.uuid) && !dismissed.has(p.uuid))
   const added = fresh.flatMap((pane, i) => buildElements(pane, known.size + i))
   return { next: [...next, ...added], changed: changed || added.length > 0 }
 }
+
+// PendingClose is a deleted pane shape awaiting the human's decision.
+type PendingClose = { binding: TarpBinding; element: ExcalidrawElement }
 
 export default function App() {
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null)
@@ -111,6 +120,17 @@ export default function App() {
   // mounted, so it is not instantaneous; the button says so and refuses to
   // stack up overlapping exports.
   const [exporting, setExporting] = useState(false)
+  // pendingClose holds live panes whose shapes were just deleted, waiting on
+  // the human to say whether that meant "close the pane" (see ClosePrompt).
+  // The element travels with the binding: cancelling has to put back the very
+  // shape that was removed, at its position, not a fresh one.
+  const [pendingClose, setPendingClose] = useState<PendingClose[]>([])
+  // represented: every pane currently drawn on the board, by uuid, with the
+  // element that draws it — the element is what a cancelled close restores.
+  const represented = useRef(new Map<string, ExcalidrawElement>())
+  // dismissed: panes the human took off the board, which the discovery loop
+  // must not put back.
+  const dismissed = useRef(new Set<string>())
   const saveTimer = useRef<number | null>(null)
 
   // Learn the session, then load its saved board (design §4.5). Restoring
@@ -146,7 +166,7 @@ export default function App() {
       }
       if (stopped) return
       const before = api.getSceneElements()
-      const { next, changed } = reconcile(before, panes)
+      const { next, changed } = reconcile(before, panes, dismissed.current)
       if (!changed) return
       api.updateScene({ elements: next })
       if (before.length === 0 && next.length > 0) {
@@ -192,6 +212,54 @@ export default function App() {
     [],
   )
 
+  // noteDeletedPanes spots pane shapes that have just left the board and asks
+  // what that should mean. Excalidraw offers no hook before a delete, so this
+  // works by diffing what is drawn now against what was drawn a moment ago.
+  //
+  // Only LIVE panes raise the question. A ghost's pane is already dead, so
+  // deleting its shape is purely a board edit — and its recording survives in
+  // the catalog regardless, per design §4.3's "nothing is deleted implicitly".
+  const noteDeletedPanes = useCallback((elements: readonly ExcalidrawElement[]) => {
+    const drawn = new Map<string, ExcalidrawElement>()
+    for (const element of elements) {
+      if (element.isDeleted) continue
+      const binding = bindingFromElement(element)
+      if (binding !== null) drawn.set(binding.uuid, element)
+    }
+    const gone: PendingClose[] = []
+    for (const [uuid, element] of represented.current) {
+      if (drawn.has(uuid)) continue
+      const binding = bindingFromElement(element)
+      if (binding !== null && binding.status === 'live') gone.push({ binding, element })
+    }
+    represented.current = drawn
+    if (gone.length > 0) setPendingClose((waiting) => [...waiting, ...gone])
+  }, [])
+
+  // closePending carries out the human's answer. Killing and removing both
+  // dismiss the pane so the discovery loop leaves it alone; cancelling puts
+  // the element back exactly where it was, keeping the invariant that a live
+  // pane on the board is a live pane in tmux.
+  const closePending = useCallback(
+    (action: 'kill' | 'remove' | 'cancel') => {
+      const panes = pendingClose
+      setPendingClose([])
+      if (api === null || panes.length === 0) return
+      if (action === 'cancel') {
+        // Bump the version so the restored copy wins over the deleted one
+        // wherever Excalidraw reconciles elements by id.
+        const restored = panes.map((pane) => ({ ...pane.element, version: pane.element.version + 1 }))
+        api.updateScene({ elements: [...api.getSceneElements(), ...restored] })
+        return
+      }
+      for (const pane of panes) {
+        dismissed.current.add(pane.binding.uuid)
+        if (action === 'kill') void killPane(pane.binding.paneId).catch(() => undefined)
+      }
+    },
+    [api, pendingClose],
+  )
+
   if (restored === null) {
     return (
       <div style={{ padding: '4rem', fontFamily: 'ui-monospace, monospace' }}>
@@ -207,6 +275,12 @@ export default function App() {
       // stay transparent for terminals to show through it (see tarp.css).
       style={{ height: '100vh', background }}
     >
+      <ClosePrompt
+        panes={pendingClose.map((pane) => pane.binding)}
+        onKill={() => closePending('kill')}
+        onRemove={() => closePending('remove')}
+        onCancel={() => closePending('cancel')}
+      />
       <Excalidraw
         excalidrawAPI={(instance) => setApi(instance)}
         initialData={{
@@ -216,6 +290,7 @@ export default function App() {
         }}
         onChange={(elements, appState) => {
           setPaneFocused(appState.activeEmbeddable?.state === 'active')
+          noteDeletedPanes(elements)
           // Excalidraw's background picker would paint an opaque canvas over
           // every terminal. Take the colour it chose, paint it ourselves, and
           // hand the canvas straight back to transparent — one extra onChange

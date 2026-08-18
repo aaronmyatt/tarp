@@ -48,3 +48,66 @@
 .tarp-export:hover {
   background: var(--button-hover-bg, #f1f0ff);
 }
+
+/* Close-pane prompt. Deliberately blocking: the destructive option here
+   kills a process, and tmux has no undo. */
+.tarp-prompt-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1002;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(0 0 0 / 35%);
+}
+
+.tarp-prompt {
+  background: var(--island-bg-color, #fff);
+  border-radius: 12px;
+  box-shadow: 0 8px 32px rgb(0 0 0 / 25%);
+  color: var(--text-primary-color, #1b1b1f);
+  font-size: 0.875rem;
+  max-width: 26rem;
+  padding: 1.25rem;
+}
+
+.tarp-prompt__title {
+  font-size: 1rem;
+  font-weight: 600;
+  margin: 0 0 0.5rem;
+}
+
+.tarp-prompt__panes {
+  font-family: ui-monospace, monospace;
+  font-size: 0.8125rem;
+  margin: 0 0 0.75rem;
+  padding-left: 1.25rem;
+}
+
+.tarp-prompt__note {
+  margin: 0 0 1rem;
+  opacity: 0.8;
+}
+
+.tarp-prompt__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  justify-content: flex-end;
+}
+
+.tarp-prompt__actions button {
+  background: var(--island-bg-color, #fff);
+  border: 1px solid var(--default-border-color, #d6d6d6);
+  border-radius: var(--border-radius-lg, 8px);
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 0.4rem 0.75rem;
+}
+
+.tarp-prompt__danger {
+  background: #c92a2a;
+  border-color: #c92a2a;
+  color: #fff;
+}

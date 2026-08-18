@@ -81,6 +81,14 @@ export async function saveBoard(session: string, scene: unknown): Promise<void> 
   if (!res.ok) throw new Error(`PUT /api/board: HTTP ${res.status}`)
 }
 
+// killPane closes a pane in tmux. Destructive and irreversible — the caller
+// must have asked the human first. A 404 means the pane was already gone,
+// which is the outcome the caller wanted anyway.
+export async function killPane(paneId: string): Promise<void> {
+  const res = await fetch(`/api/pane/${paneId.slice(1)}/kill`, { method: 'POST' })
+  if (!res.ok && res.status !== 404) throw new Error(`POST kill: HTTP ${res.status}`)
+}
+
 // fetchSession asks the daemon which tmux session it is mirroring — that
 // name is also the board's identity on disk (design §4.5: one board per
 // session), so the UI never has to guess it.
