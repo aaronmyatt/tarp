@@ -2,12 +2,13 @@ import { useEffect, useRef } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
+import { DEFAULT_FONT_SIZE, TERMINAL_INSET, observeFit } from './fit'
 import { registerTerminal } from './panes'
 
 // LivePane: one xterm.js terminal bridged to one tmux pane over the daemon's
 // WebSocket (design §4.6). Geometry rule: the terminal keeps tmux's real
-// cols x rows — resizing the canvas shape zooms (CSS scale), it never fights
-// tmux over pane size (`resize-pane` is explicitly not sent).
+// cols x rows — resizing the canvas shape changes the FONT SIZE, never the
+// grid, so tarp never fights tmux over pane size (`resize-pane` is not sent).
 export function LivePane({
   paneId,
   uuid,
@@ -19,25 +20,23 @@ export function LivePane({
   cols: number
   rows: number
 }) {
-  const outerRef = useRef<HTMLDivElement>(null)
-  const innerRef = useRef<HTMLDivElement>(null)
+  const viewportRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    const outer = outerRef.current
-    const inner = innerRef.current
-    if (!outer || !inner) return
+    const viewport = viewportRef.current
+    if (!viewport) return
 
     // Ref: https://xtermjs.org/docs/api/terminal/classes/terminal/
     const term = new Terminal({
       cols,
       rows,
-      fontSize: 13,
+      fontSize: DEFAULT_FONT_SIZE,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       cursorBlink: true,
       scrollback: 5000,
       theme: { background: '#0b0e14' },
     })
-    term.open(inner)
+    term.open(viewport)
     // Export reads the terminal's buffer straight out of this registry.
     const unregister = registerTerminal(uuid, term)
     try {
@@ -65,23 +64,15 @@ export function LivePane({
       if (ws.readyState === WebSocket.OPEN) ws.send(encoder.encode(data))
     })
 
-    // Fit the fixed-geometry terminal to the (freely resizable) shape by
-    // scaling, preserving aspect ratio.
-    const rescale = () => {
-      const el = term.element
-      if (!el || el.offsetWidth === 0 || el.offsetHeight === 0) return
-      const k = Math.min(outer.clientWidth / el.offsetWidth, outer.clientHeight / el.offsetHeight)
-      inner.style.transform = `scale(${k})`
-    }
-    rescale()
-    // Ref: https://developer.mozilla.org/en-US/docs/Web/API/ResizeObserver
-    const resizeObserver = new ResizeObserver(rescale)
-    resizeObserver.observe(outer)
+    // Keep the grid filling the shape by resizing the font, not by scaling
+    // the pixels — see fit.ts for why that distinction decides whether mouse
+    // selection lands on the right line.
+    const stopFitting = observeFit(term, viewport)
 
     return () => {
+      stopFitting()
       unregister()
       onData.dispose()
-      resizeObserver.disconnect()
       ws.close()
       term.dispose()
     }
@@ -89,18 +80,17 @@ export function LivePane({
 
   return (
     <div
-      ref={outerRef}
       style={{
         width: '100%',
         height: '100%',
         overflow: 'hidden',
         background: '#0b0e14',
         borderRadius: 6,
-        padding: 4,
+        padding: TERMINAL_INSET,
         boxSizing: 'border-box',
       }}
     >
-      <div ref={innerRef} style={{ transformOrigin: '0 0', width: 'fit-content' }} />
+      <div ref={viewportRef} style={{ width: '100%', height: '100%', overflow: 'hidden' }} />
     </div>
   )
 }

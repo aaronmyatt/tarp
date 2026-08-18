@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
+import { DEFAULT_FONT_SIZE, TERMINAL_INSET, observeFit } from './fit'
 import { registerTerminal } from './panes'
 import { fetchCast } from './tarp'
 import type { CastEvent } from './tarp'
@@ -18,8 +19,7 @@ export function GhostPane({
   cols: number
   rows: number
 }) {
-  const outerRef = useRef<HTMLDivElement>(null)
-  const innerRef = useRef<HTMLDivElement>(null)
+  const viewportRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const [events, setEvents] = useState<CastEvent[] | null>(null)
   const [position, setPosition] = useState(0)
@@ -27,23 +27,22 @@ export function GhostPane({
 
   // Mount the terminal once and paint the death snapshot into it.
   useEffect(() => {
-    const outer = outerRef.current
-    const inner = innerRef.current
-    if (!outer || !inner) return
+    const viewport = viewportRef.current
+    if (!viewport) return
 
     // disableStdin: a ghost cannot be typed into; its process is gone.
     // Ref: https://xtermjs.org/docs/api/terminal/interfaces/iterminaloptions/
     const term = new Terminal({
       cols,
       rows,
-      fontSize: 13,
+      fontSize: DEFAULT_FONT_SIZE,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       disableStdin: true,
       cursorBlink: false,
       scrollback: 10000,
       theme: { background: '#0b0e14' },
     })
-    term.open(inner)
+    term.open(viewport)
     termRef.current = term
     // Export reads the terminal's buffer straight out of this registry.
     const unregister = registerTerminal(uuid, term)
@@ -61,22 +60,15 @@ export function GhostPane({
         if (!disposed) term.write('\x1b[2m[tarp: no snapshot for this ghost]\x1b[0m')
       })
 
-    // Same zoom-not-resize rule as LivePane: fixed cols x rows, CSS scale.
-    const rescale = () => {
-      const el = term.element
-      if (!el || el.offsetWidth === 0 || el.offsetHeight === 0) return
-      const k = Math.min(outer.clientWidth / el.offsetWidth, outer.clientHeight / el.offsetHeight)
-      inner.style.transform = `scale(${k})`
-    }
-    rescale()
-    const resizeObserver = new ResizeObserver(rescale)
-    resizeObserver.observe(outer)
+    // Same rule as LivePane: fixed cols x rows, fitted by font size (see
+    // fit.ts) so mouse selection keeps landing on the line under the pointer.
+    const stopFitting = observeFit(term, viewport)
 
     return () => {
       disposed = true
+      stopFitting()
       unregister()
       termRef.current = null
-      resizeObserver.disconnect()
       term.dispose()
     }
   }, [uuid, cols, rows])
@@ -117,14 +109,13 @@ export function GhostPane({
 
   return (
     <div
-      ref={outerRef}
       style={{
         width: '100%',
         height: '100%',
         overflow: 'hidden',
         background: '#0b0e14',
         borderRadius: 6,
-        padding: 4,
+        padding: TERMINAL_INSET,
         boxSizing: 'border-box',
         position: 'relative',
         display: 'flex',
@@ -133,9 +124,7 @@ export function GhostPane({
         filter: 'grayscale(0.45) brightness(0.8)',
       }}
     >
-      <div style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
-        <div ref={innerRef} style={{ transformOrigin: '0 0', width: 'fit-content' }} />
-      </div>
+      <div ref={viewportRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }} />
       <div
         style={{
           position: 'absolute',
