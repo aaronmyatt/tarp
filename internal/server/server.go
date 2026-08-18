@@ -42,6 +42,9 @@ type Source interface {
 	Unsubscribe(sub *mirror.Subscription)
 	SendKeys(ctx context.Context, paneID string, data []byte) error
 	Capture(ctx context.Context, paneID string) ([]byte, error)
+	// Kill closes a pane in tmux — the board's only destructive power over
+	// process truth, and the reason the UI confirms before using it.
+	Kill(ctx context.Context, paneID string) error
 	// Session names the mirrored tmux session, which is also the board's
 	// identity on disk (design §4.5: one board per session).
 	Session() string
@@ -113,6 +116,7 @@ func New(deps Deps) *Server {
 	mux.HandleFunc("GET /api/ghost/{uuid}/snapshot", s.handleGhostSnapshot)
 	mux.HandleFunc("GET /api/ghost/{uuid}/text", s.handleGhostText)
 	mux.HandleFunc("GET /api/pane/{id}/text", s.handlePaneText)
+	mux.HandleFunc("POST /api/pane/{id}/kill", s.handlePaneKill)
 	mux.HandleFunc("GET /api/search", s.handleSearch)
 	mux.HandleFunc("GET /api/cast/{uuid}", s.handleCast)
 	mux.HandleFunc("GET /api/board/{session}", s.handleBoardGet)

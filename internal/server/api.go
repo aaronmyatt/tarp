@@ -11,6 +11,7 @@ import (
 
 	"github.com/aaronmyatt/tarp/internal/assert"
 	"github.com/aaronmyatt/tarp/internal/board"
+	"github.com/aaronmyatt/tarp/internal/mirror"
 	"github.com/aaronmyatt/tarp/internal/record"
 )
 
@@ -158,6 +159,49 @@ func (s *Server) handleGhostText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writePlainText(w, snapshot)
+}
+
+// handlePaneKill closes a pane in tmux at the board's request — deleting a
+// pane's shape on the canvas closes the pane behind it.
+//
+// POST, not GET: this destroys a running process, so it must never be
+// reachable by a prefetch, a stray link, or a refresh. The pane id arrives
+// from a browser, so it is checked for shape AND then confirmed against the
+// mirror's registry: tarp will only kill a pane it is actually mirroring.
+func (s *Server) handlePaneKill(w http.ResponseWriter, r *http.Request) {
+	assert.Always(s.source != nil, "handlePaneKill requires a pane source")
+	if !validPanePathID(r.PathValue("id")) {
+		http.Error(w, "invalid pane id", http.StatusBadRequest)
+		return
+	}
+	paneID := "%" + r.PathValue("id")
+	metas, err := s.source.Panes(r.Context())
+	if err != nil {
+		http.Error(w, "panes: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	if !mirrorsPane(metas, paneID) {
+		// Already dead, or never ours. Either way there is nothing to kill,
+		// and the board's shape is right to be gone.
+		http.Error(w, "no such live pane", http.StatusNotFound)
+		return
+	}
+	if err := s.source.Kill(r.Context(), paneID); err != nil {
+		http.Error(w, "kill-pane: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// mirrorsPane reports whether the mirror's registry holds this pane.
+func mirrorsPane(metas []mirror.PaneMeta, paneID string) bool {
+	assert.Always(paneID != "", "pane lookup requires an id")
+	for _, meta := range metas { // bounded by the mirror's registry cap
+		if meta.TmuxID == paneID {
+			return true
+		}
+	}
+	return false
 }
 
 // writePlainText strips terminal escapes and serves what is left. The same

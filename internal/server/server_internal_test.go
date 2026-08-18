@@ -26,11 +26,12 @@ import (
 // fakeSource fakes the mirror: fixed pane list, hand-fed subscription
 // bytes, captured keystrokes — the seam that keeps these tests tmux-free.
 type fakeSource struct {
-	panes []mirror.PaneMeta
-	feed  chan []byte // becomes the subscription channel
-	sent  chan []byte
-	seed  []byte
-	mu    sync.Mutex
+	panes  []mirror.PaneMeta
+	feed   chan []byte // becomes the subscription channel
+	sent   chan []byte
+	seed   []byte
+	killed []string
+	mu     sync.Mutex
 }
 
 func newFakeSource() *fakeSource {
@@ -64,6 +65,13 @@ func (f *fakeSource) SendKeys(_ context.Context, _ string, data []byte) error {
 
 func (f *fakeSource) Capture(_ context.Context, _ string) ([]byte, error) {
 	return f.seed, nil
+}
+
+func (f *fakeSource) Kill(_ context.Context, paneID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.killed = append(f.killed, paneID)
+	return nil
 }
 
 func (f *fakeSource) Session() string { return "testsess" }
@@ -393,6 +401,66 @@ func TestPlainTextEndpoints(t *testing.T) {
 		}
 		_ = resp.Body.Close()
 	}
+}
+
+func TestPaneKillEndpoint(t *testing.T) {
+	t.Parallel()
+	source := newFakeSource()
+	ts := httptest.NewServer(New(Deps{
+		Panes: source, Ghosts: newFakeGhosts(), Search: newFakeSearch(t),
+		Board: newFakeBoard(), UI: testUIFS(),
+	}).Handler())
+	defer ts.Close()
+
+	if code := testPost(t, ts.URL+"/api/pane/0/kill"); code != http.StatusNoContent {
+		t.Fatalf("POST kill = %d, want 204", code)
+	}
+	source.mu.Lock()
+	killed := append([]string(nil), source.killed...)
+	source.mu.Unlock()
+	if len(killed) != 1 || killed[0] != "%0" {
+		t.Errorf("killed = %v, want [%%0]", killed)
+	}
+
+	// A pane the mirror does not hold is never killed, whatever the caller
+	// asks for — the id came from a browser.
+	if code := testPost(t, ts.URL+"/api/pane/99/kill"); code != http.StatusNotFound {
+		t.Errorf("POST kill for an unmirrored pane = %d, want 404", code)
+	}
+	if code := testPost(t, ts.URL+"/api/pane/abc/kill"); code != http.StatusBadRequest {
+		t.Errorf("POST kill with a bad id = %d, want 400", code)
+	}
+
+	// Destroying a process must not be reachable by a GET: no prefetch, no
+	// stray link, no refresh. The route is POST-only, so a GET falls through
+	// to the static handler — the code matters less than the fact that it
+	// does not succeed and does not kill.
+	resp := testGet(t, ts.URL+"/api/pane/0/kill")
+	defer resp.Body.Close() //nolint:errcheck // test teardown
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		t.Errorf("GET kill = %d, want a rejection", resp.StatusCode)
+	}
+	source.mu.Lock()
+	total := len(source.killed)
+	source.mu.Unlock()
+	if total != 1 {
+		t.Errorf("kills after rejected requests = %d, want 1", total)
+	}
+}
+
+// testPost issues a bodyless POST and returns the status code.
+func testPost(t *testing.T, url string) int {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	defer resp.Body.Close() //nolint:errcheck // test teardown
+	return resp.StatusCode
 }
 
 func TestSearchEndpoint(t *testing.T) {
