@@ -13,6 +13,8 @@ import (
 const (
 	// captureTimeout bounds seed/browser capture-pane round trips.
 	captureTimeout = 15 * time.Second
+	// killTimeout bounds a kill-pane round trip.
+	killTimeout = 10 * time.Second
 	// Undertaker mode (design §4.2): checkpoint a pane after this much
 	// output silence (debounced) ...
 	checkpointSilence = 2 * time.Second
@@ -175,6 +177,26 @@ func (m *Mirror) Panes(ctx context.Context) ([]PaneMeta, error) {
 func (m *Mirror) SendKeys(ctx context.Context, paneID string, data []byte) error {
 	assert.Always(len(data) > 0, "SendKeys requires bytes")
 	return m.client.SendKeys(ctx, paneID, data)
+}
+
+// Kill closes a pane in tmux.
+//
+// This is the one place tarp reaches into process truth, which design §1
+// otherwise reserves entirely for tmux. It earns its place by symmetry:
+// `tarp exhume` already creates panes, and anything that can reach this
+// daemon can already type `exit` into the shell. Killing is still strictly
+// destructive and irreversible, so the board asks before calling it.
+//
+// Killing the last pane of a window closes that window too — that is tmux's
+// own behaviour, and it is how closing a "window" on the canvas works.
+// Ref: https://man.openbsd.org/tmux#kill-pane
+func (m *Mirror) Kill(ctx context.Context, paneID string) error {
+	assert.Always(paneID != "", "Kill requires a pane id")
+	assert.Always(strings.HasPrefix(paneID, "%"), "pane id must carry its sigil")
+	killCtx, cancel := context.WithTimeout(ctx, killTimeout)
+	defer cancel()
+	_, err := m.client.Command(killCtx, "kill-pane -t "+paneID)
+	return err
 }
 
 // Capture returns the pane's current visible screen with escapes — the
