@@ -1,0 +1,50 @@
+/*
+ * Layering: annotations over terminals.
+ *
+ * Excalidraw paints committed shapes onto a canvas at z-index 1 and mounts
+ * embeddables — tarp's terminals — as real DOM at z-index 2. So a terminal
+ * always covers every arrow, circle and note drawn on it, which defeats the
+ * point of annotating a pane. Dropping the embeddable layer below the canvas,
+ * with a transparent canvas background so the terminals still show through,
+ * puts the ink on top where it belongs.
+ *
+ * The selector is deliberately more specific than Excalidraw's own
+ * (.excalidraw__embeddable-container), so this wins regardless of the order
+ * stylesheets happen to land in the bundle.
+ *
+ * Trade-off, accepted knowingly: this is global. Excalidraw's own
+ * send-to-back / bring-to-front no longer orders panes against shapes — every
+ * shape floats above every pane, and a shape can no longer be tucked behind
+ * a terminal.
+ */
+.excalidraw .excalidraw__embeddable-container {
+  z-index: 0;
+}
+
+/*
+ * ...except while a pane is focused for typing. Excalidraw enables pointer
+ * events on the active embeddable so keystrokes reach it, but a canvas
+ * stacked above would swallow those clicks first. While a pane is active the
+ * terminals come back to the front; clicking away on the canvas deactivates
+ * the pane and the annotations return on top.
+ */
+.tarp-pane-focused .excalidraw .excalidraw__embeddable-container {
+  z-index: 2;
+}
+
+/* The board's own control, rendered into Excalidraw's top-right slot. */
+.tarp-export {
+  background: var(--island-bg-color, #fff);
+  border: 1px solid var(--default-border-color, #d6d6d6);
+  border-radius: var(--border-radius-lg, 8px);
+  color: var(--text-primary-color, #1b1b1f);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 0.75rem;
+  height: 2.25rem;
+  padding: 0 0.75rem;
+}
+
+.tarp-export:hover {
+  background: var(--button-hover-bg, #f1f0ff);
+}

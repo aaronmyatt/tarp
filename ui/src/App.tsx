@@ -1,20 +1,31 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Excalidraw, convertToExcalidrawElements } from '@excalidraw/excalidraw'
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types'
 import type { ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types'
 import { GhostPane } from './GhostPane'
 import { LivePane } from './LivePane'
-import { bindingFromElement, fetchPanes, isTarpLink, tarpLink } from './tarp'
+import { exportBoardPng } from './exportPng'
+import {
+  BOARD_BACKGROUND,
+  CELL_HEIGHT,
+  CELL_WIDTH,
+  PANE_PADDING,
+  bindingFromElement,
+  fetchPanes,
+  fetchSession,
+  isTarpLink,
+  loadBoard,
+  saveBoard,
+  tarpLink,
+} from './tarp'
 import type { PaneInfo } from './tarp'
 
-// Rough pixels-per-cell at fontSize 13, only used to give a shape a sensible
-// initial size; after that the shape is the human's to resize.
-const CELL_WIDTH = 8
-const CELL_HEIGHT = 17
-const PANE_PADDING = 8
-// How often the board asks the daemon for newly appeared panes (M2). The
-// push channel (and ghost transitions) arrive with M3.
+// How often the board asks the daemon for newly appeared (and vanished)
+// panes. A push channel can come later; polling is honest and cheap.
 const PANE_POLL_MS = 2000
+// Autosave debounce (design §4.5): the scene is written at most this often
+// while you are drawing, and the server writes it atomically.
+const SAVE_DEBOUNCE_MS = 1000
 
 // buildElements creates one embeddable shape for a pane, offset into a
 // simple grid by placement index. tarp never moves an element the user has
@@ -54,18 +65,24 @@ function buildElements(pane: PaneInfo, index: number): ExcalidrawElement[] {
   ]
 }
 
-// morphDeadToGhosts flips shapes whose pane vanished from the live registry
-// to ghost status (design §5: live → dying → ghost — the shape STAYS). Only
-// customData changes; geometry is untouched, so annotations keep their
-// anchors. Bumping version tells Excalidraw the element really changed.
-function morphDeadToGhosts(
+// reconcile folds the daemon's live-pane list into the scene: panes that are
+// live but unrepresented get a shape appended, and shapes whose pane is gone
+// become ghosts in place (design §5 — the shape STAYS, so annotations keep
+// their anchors). Matching is by uuid: tmux reuses pane ids, uuids are for
+// the pane's lifetime.
+function reconcile(
   scene: readonly ExcalidrawElement[],
-  liveIDs: ReadonlySet<string>,
+  panes: readonly PaneInfo[],
 ): { next: ExcalidrawElement[]; changed: boolean } {
+  const liveUUIDs = new Set(panes.map((p) => p.uuid))
+  const known = new Set<string>()
   let changed = false
+
   const next = scene.map((el) => {
     const binding = bindingFromElement(el)
-    if (binding === null || binding.status !== 'live' || liveIDs.has(binding.paneId)) return el
+    if (binding === null) return el
+    known.add(binding.uuid)
+    if (binding.status !== 'live' || liveUUIDs.has(binding.uuid)) return el
     changed = true
     return {
       ...el,
@@ -73,18 +90,48 @@ function morphDeadToGhosts(
       customData: { tarp: { ...binding, status: 'ghost' as const } },
     }
   })
-  return { next, changed }
+
+  const fresh = panes.filter((p) => !known.has(p.uuid))
+  const added = fresh.flatMap((pane, i) => buildElements(pane, known.size + i))
+  return { next: [...next, ...added], changed: changed || added.length > 0 }
 }
 
 export default function App() {
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null)
+  const [session, setSession] = useState<string | null>(null)
+  const [restored, setRestored] = useState<readonly ExcalidrawElement[] | null>(null)
+  // paneFocused: a pane is activated for typing, so terminals must come back
+  // above the canvas to receive clicks and keys (see tarp.css).
+  const [paneFocused, setPaneFocused] = useState(false)
+  // background is the board's colour. Excalidraw would normally paint this on
+  // its canvas, but that canvas must stay transparent for terminals to show
+  // through, so tarp paints it and keeps the canvas clear.
+  const [background, setBackground] = useState(BOARD_BACKGROUND)
+  const saveTimer = useRef<number | null>(null)
 
-  // Pane discovery loop: any pane the daemon knows and the board doesn't
-  // gets a shape appended. Vanished panes keep their shapes — that is the
-  // seed of M3's ghosts (their WS stream ends and the terminal freezes).
+  // Learn the session, then load its saved board (design §4.5). Restoring
+  // first is what lets yesterday's ghosts — and the ink around them — come
+  // back after a restart.
   useEffect(() => {
-    if (api === null) return
-    const known = new Set<string>()
+    let stopped = false
+    void (async () => {
+      const name = await fetchSession().catch(() => 'default')
+      if (stopped) return
+      setSession(name)
+      const board = await loadBoard(name).catch(() => null)
+      if (stopped) return
+      const saved = board?.appState?.viewBackgroundColor
+      if (typeof saved === 'string' && saved !== 'transparent') setBackground(saved)
+      setRestored((board?.elements as ExcalidrawElement[] | undefined) ?? [])
+    })()
+    return () => {
+      stopped = true
+    }
+  }, [])
+
+  // Pane discovery loop: append shapes for new panes, ghost the departed.
+  useEffect(() => {
+    if (api === null || restored === null) return
     let stopped = false
     const sync = async () => {
       let panes: PaneInfo[]
@@ -94,22 +141,11 @@ export default function App() {
         return // daemon briefly away; next tick retries
       }
       if (stopped) return
-      const fresh = panes.filter((p) => !known.has(p.id))
-      const added = fresh.flatMap((pane) => {
-        const index = known.size
-        known.add(pane.id)
-        return buildElements(pane, index)
-      })
-      // Panes gone from the registry leave ghosts behind. A dead pane's id
-      // leaves `known` too: if tmux ever reuses it, that is a NEW pane.
-      const liveIDs = new Set(panes.map((p) => p.id))
-      for (const id of known) {
-        if (!liveIDs.has(id)) known.delete(id)
-      }
-      const { next, changed } = morphDeadToGhosts(api.getSceneElements(), liveIDs)
-      if (added.length === 0 && !changed) return
-      api.updateScene({ elements: [...next, ...added] })
-      if (known.size === fresh.length && added.length > 0) {
+      const before = api.getSceneElements()
+      const { next, changed } = reconcile(before, panes)
+      if (!changed) return
+      api.updateScene({ elements: next })
+      if (before.length === 0 && next.length > 0) {
         api.scrollToContent(undefined, { fitToContent: true })
       }
     }
@@ -119,23 +155,104 @@ export default function App() {
       stopped = true
       clearInterval(timer)
     }
-  }, [api])
+  }, [api, restored])
+
+  // Debounced autosave. Excalidraw calls onChange on every pointer move, so
+  // the timer is reset rather than queued.
+  const scheduleSave = useCallback(
+    (elements: readonly ExcalidrawElement[]) => {
+      if (session === null) return
+      if (saveTimer.current !== null) window.clearTimeout(saveTimer.current)
+      saveTimer.current = window.setTimeout(() => {
+        saveTimer.current = null
+        // The scene is written as a standard Excalidraw document so vanilla
+        // Excalidraw can open the file straight off disk.
+        void saveBoard(session, {
+          type: 'excalidraw',
+          version: 2,
+          source: 'tarp',
+          elements,
+          // Persist the board colour tarp is painting, so opening the file in
+          // vanilla Excalidraw shows the same background it had here.
+          appState: { viewBackgroundColor: background },
+        }).catch(() => undefined)
+      }, SAVE_DEBOUNCE_MS)
+    },
+    [session, background],
+  )
+
+  useEffect(
+    () => () => {
+      if (saveTimer.current !== null) window.clearTimeout(saveTimer.current)
+    },
+    [],
+  )
+
+  if (restored === null) {
+    return (
+      <div style={{ padding: '4rem', fontFamily: 'ui-monospace, monospace' }}>
+        connecting to tarp daemon…
+      </div>
+    )
+  }
 
   return (
-    <div style={{ height: '100vh' }}>
+    <div
+      className={paneFocused ? 'tarp-pane-focused' : undefined}
+      // tarp paints the board background itself: the Excalidraw canvas has to
+      // stay transparent for terminals to show through it (see tarp.css).
+      style={{ height: '100vh', background }}
+    >
       <Excalidraw
         excalidrawAPI={(instance) => setApi(instance)}
+        initialData={{
+          elements: restored,
+          scrollToContent: true,
+          appState: { viewBackgroundColor: 'transparent' },
+        }}
+        onChange={(elements, appState) => {
+          setPaneFocused(appState.activeEmbeddable?.state === 'active')
+          // Excalidraw's background picker would paint an opaque canvas over
+          // every terminal. Take the colour it chose, paint it ourselves, and
+          // hand the canvas straight back to transparent — one extra onChange
+          // that the equality guard then stops.
+          if (appState.viewBackgroundColor !== 'transparent') {
+            setBackground(appState.viewBackgroundColor)
+            api?.updateScene({ appState: { viewBackgroundColor: 'transparent' } })
+          }
+          scheduleSave(elements)
+        }}
+        renderTopRightUI={() => (
+          <button
+            type="button"
+            className="tarp-export"
+            title="Export the board as a PNG, terminal text included"
+            onClick={() => {
+              if (api === null || session === null) return
+              void exportBoardPng(api.getSceneElements(), api.getAppState(), session, background)
+            }}
+          >
+            Export PNG
+          </button>
+        )}
         validateEmbeddable={(link) => isTarpLink(link)}
         renderEmbeddable={(element) => {
           const binding = bindingFromElement(element)
           if (binding === null) return null
           switch (binding.status) {
             case 'live':
-              return <LivePane paneId={binding.paneId} cols={binding.width} rows={binding.height} />
+              return (
+                <LivePane
+                  paneId={binding.paneId}
+                  uuid={binding.uuid}
+                  cols={binding.width}
+                  rows={binding.height}
+                />
+              )
             case 'ghost':
               return <GhostPane uuid={binding.uuid} cols={binding.width} rows={binding.height} />
             case 'baked':
-              return null // baked ghosts become native elements in M4
+              return null // baked ghosts are native text elements; nothing to mount
           }
         }}
       />

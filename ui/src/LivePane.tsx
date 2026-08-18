@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
+import { registerTerminal } from './panes'
 
 // LivePane: one xterm.js terminal bridged to one tmux pane over the daemon's
 // WebSocket (design §4.6). Geometry rule: the terminal keeps tmux's real
@@ -9,10 +10,12 @@ import '@xterm/xterm/css/xterm.css'
 // tmux over pane size (`resize-pane` is explicitly not sent).
 export function LivePane({
   paneId,
+  uuid,
   cols,
   rows,
 }: {
   paneId: string
+  uuid: string
   cols: number
   rows: number
 }) {
@@ -35,6 +38,8 @@ export function LivePane({
       theme: { background: '#0b0e14' },
     })
     term.open(inner)
+    // Export reads the terminal's buffer straight out of this registry.
+    const unregister = registerTerminal(uuid, term)
     try {
       // WebGL keeps up with output floods (design §12); DOM renderer is the
       // silent fallback where WebGL contexts are unavailable.
@@ -74,12 +79,13 @@ export function LivePane({
     resizeObserver.observe(outer)
 
     return () => {
+      unregister()
       onData.dispose()
       resizeObserver.disconnect()
       ws.close()
       term.dispose()
     }
-  }, [paneId, cols, rows])
+  }, [paneId, uuid, cols, rows])
 
   return (
     <div
