@@ -107,6 +107,10 @@ export default function App() {
   // its canvas, but that canvas must stay transparent for terminals to show
   // through, so tarp paints it and keeps the canvas clear.
   const [background, setBackground] = useState(BOARD_BACKGROUND)
+  // exporting: the PNG pass fetches content for panes the browser has not
+  // mounted, so it is not instantaneous; the button says so and refuses to
+  // stack up overlapping exports.
+  const [exporting, setExporting] = useState(false)
   const saveTimer = useRef<number | null>(null)
 
   // Learn the session, then load its saved board (design §4.5). Restoring
@@ -226,15 +230,19 @@ export default function App() {
           <button
             type="button"
             className="tarp-export"
+            disabled={exporting}
             title="Export the board as a PNG, terminal text included"
             onClick={() => {
-              if (api === null || session === null) return
+              if (api === null || session === null || exporting) return
+              setExporting(true)
               void exportBoardPng(api.getSceneElements(), api.getAppState(), session, background)
+                .finally(() => setExporting(false))
             }}
           >
-            Export PNG
+            {exporting ? 'Exporting…' : 'Export PNG'}
           </button>
         )}
+        UIOptions={{ canvasActions: { saveAsImage: false } }}
         validateEmbeddable={(link) => isTarpLink(link)}
         renderEmbeddable={(element) => {
           const binding = bindingFromElement(element)

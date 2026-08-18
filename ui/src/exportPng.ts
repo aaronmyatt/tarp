@@ -1,7 +1,7 @@
 import { exportToBlob } from '@excalidraw/excalidraw'
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types'
 import type { AppState } from '@excalidraw/excalidraw/types'
-import { visibleLines } from './panes'
+import { paneLines } from './panes'
 import { LINE_HEIGHT, MONO_ASPECT, PANE_PADDING, bindingFromElement } from './tarp'
 
 // Excalidraw's monospace font family id (3 = code).
@@ -27,21 +27,31 @@ const EXPORT_SCALE = 2
 //
 // Pane elements are emitted FIRST so they paint at the bottom, matching what
 // the board shows (tarp.css keeps terminals under every drawn shape).
-export function substituteTerminals(scene: readonly ExcalidrawElement[]): ExcalidrawElement[] {
+export async function substituteTerminals(
+  scene: readonly ExcalidrawElement[],
+): Promise<ExcalidrawElement[]> {
   const panes: ExcalidrawElement[] = []
   const rest: ExcalidrawElement[] = []
+  const pending: Promise<void>[] = []
   for (const element of scene) {
     const binding = bindingFromElement(element)
-    if (binding === null) {
+    if (binding === null || binding.status === 'baked') {
+      // A baked ghost is already a native text element; nothing to supply.
       rest.push(element)
       continue
     }
-    const lines = binding.status === 'baked' ? null : visibleLines(binding.uuid)
-    // A pane whose terminal is not mounted (scrolled out of Excalidraw's
-    // viewport, or already baked) keeps its own appearance rather than
-    // exporting as a blank box with the wrong z-order.
-    panes.push(lines === null ? element : asTextElement(element, lines, binding.width, binding.height))
+    // Reserve the slot now so panes keep their order while their content is
+    // fetched in parallel.
+    const slot = panes.length
+    panes.push(element)
+    pending.push(
+      paneLines(binding).then((lines) => {
+        if (lines.length === 0) return // keep the plain shape rather than lying
+        panes[slot] = asTextElement(element, lines, binding.width, binding.height)
+      }),
+    )
   }
+  await Promise.all(pending)
   return [...panes, ...rest]
 }
 
@@ -99,7 +109,7 @@ export async function exportBoardPng(
 ): Promise<void> {
   // Ref: https://docs.excalidraw.com/docs/@excalidraw/excalidraw/api/utils/export
   const blob = await exportToBlob({
-    elements: substituteTerminals(elements),
+    elements: await substituteTerminals(elements),
     appState: {
       ...appState,
       // The board's canvas is transparent so terminals show through it, so
